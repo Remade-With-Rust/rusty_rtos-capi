@@ -2128,15 +2128,15 @@ pub unsafe extern "C" fn xStreamBufferReceive(
     // "two of ~290 on the M3, zero on the host" is exactly that shape. An
     // instrument that reproduces the asymmetry it is measuring has to be
     // ruled out before the asymmetry is believed.
-    let mut entered_at: Option<u64> = None;
+    let mut entered_at = 0u64;
     loop {
         let Some((now, outcome)) =
             with_kernel(|k| (k.tick_count(), k.stream_buffer_receive(b, out, ticks)))
         else {
             return 0;
         };
-        if entered_at.is_none() {
-            entered_at = Some(now);
+        if spins == 0 {
+            entered_at = now;
         }
         match outcome {
             Ok(Wait::Ready(n)) => {
@@ -2144,24 +2144,13 @@ pub unsafe extern "C" fn xStreamBufferReceive(
                     if let Some(c) = SB_RECV_BYTES.get(n.min(9)) {
                         c.fetch_add(1, Ordering::Relaxed);
                     }
-                    let trigger = IS_TRIGGER_BUFFER
+                    // `Relaxed`: set when the buffer was created, before the
+                    // C had a handle to receive with.
+                    if IS_TRIGGER_BUFFER
                         .get(b.index() as usize)
-                        .is_some_and(|f| f.load(Ordering::SeqCst));
-                    if trigger {
-                        if let Some(c) = SB_TRIGGER_BYTES.get(n.min(9)) {
-                            c.fetch_add(1, Ordering::Relaxed);
-                        }
-                        let blocked = now.saturating_sub(entered_at.unwrap_or(now));
-                        if let Some(c) = SB_TRIGGER_TICKS.get((blocked as usize).min(9)) {
-                            c.fetch_add(1, Ordering::Relaxed);
-                        }
-                        // A receive that blocked longer than it asked.
-                        if blocked > ticks {
-                            let which = SB_OVERBLOCKS.fetch_add(1, Ordering::Relaxed) as usize;
-                            if let Some(slot) = SB_OVERBLOCK_AT.get(which) {
-                                slot.store(entered_at.unwrap_or(0) as u32, Ordering::Relaxed);
-                            }
-                        }
+                        .is_some_and(|f| f.load(Ordering::Relaxed))
+                    {
+                        note_trigger_receive(n, ticks, entered_at, now);
                     }
                 }
                 return n;
@@ -2173,6 +2162,27 @@ pub unsafe extern "C" fn xStreamBufferReceive(
                 spins = wait_again(spins, "xStreamBufferReceive");
             }
             Err(_) => return 0,
+        }
+    }
+}
+
+/// The trigger-level test's receive, by bytes and by ticks blocked. Out of
+/// line: one nine-byte buffer in the demo set is what it is for.
+#[cold]
+#[inline(never)]
+fn note_trigger_receive(n: usize, ticks: u64, entered_at: u64, now: u64) {
+    if let Some(c) = SB_TRIGGER_BYTES.get(n.min(9)) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+    let blocked = now.saturating_sub(entered_at);
+    if let Some(c) = SB_TRIGGER_TICKS.get((blocked as usize).min(9)) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+    // A receive that blocked longer than it asked.
+    if blocked > ticks {
+        let which = SB_OVERBLOCKS.fetch_add(1, Ordering::Relaxed) as usize;
+        if let Some(slot) = SB_OVERBLOCK_AT.get(which) {
+            slot.store(entered_at as u32, Ordering::Relaxed);
         }
     }
 }
