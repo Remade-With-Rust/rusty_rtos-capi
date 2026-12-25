@@ -2090,6 +2090,11 @@ pub unsafe extern "C" fn xStreamBufferSend(
     let Some(b) = stream_from_c(xStreamBuffer) else {
         return 0;
     };
+    // `stream_buffer.c` asserts on a NULL. A slice of one is not a thing Rust
+    // has, whatever its length, so it is turned away here.
+    if pvTxData.is_null() {
+        return 0;
+    }
     // SAFETY: the C promised `xDataLengthBytes` readable bytes.
     let data = unsafe { core::slice::from_raw_parts(pvTxData.cast::<u8>(), xDataLengthBytes) };
     let ticks = u64::from(xTicksToWait);
@@ -2119,6 +2124,9 @@ pub unsafe extern "C" fn xStreamBufferReceive(
     let Some(b) = stream_from_c(xStreamBuffer) else {
         return 0;
     };
+    if pvRxData.is_null() {
+        return 0;
+    }
     // SAFETY: the C promised `xBufferLengthBytes` writable bytes.
     let out = unsafe { core::slice::from_raw_parts_mut(pvRxData.cast::<u8>(), xBufferLengthBytes) };
     let ticks = u64::from(xTicksToWait);
@@ -2204,6 +2212,9 @@ pub unsafe extern "C" fn xStreamBufferSendFromISR(
     xDataLengthBytes: usize,
     pxHigherPriorityTaskWoken: *mut BaseType_t,
 ) -> usize {
+    if pvTxData.is_null() {
+        return 0;
+    }
     let Some(b) = stream_from_c(xStreamBuffer) else {
         return 0;
     };
@@ -2228,6 +2239,9 @@ pub unsafe extern "C" fn xStreamBufferReceiveFromISR(
     xBufferLengthBytes: usize,
     pxHigherPriorityTaskWoken: *mut BaseType_t,
 ) -> usize {
+    if pvRxData.is_null() {
+        return 0;
+    }
     let Some(b) = stream_from_c(xStreamBuffer) else {
         return 0;
     };

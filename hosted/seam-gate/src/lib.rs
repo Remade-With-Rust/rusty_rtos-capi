@@ -13,7 +13,7 @@ pub(crate) use cell::*;
 
 use abi::*;
 use core::ffi::c_void;
-use core::ptr::null_mut;
+use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::SeqCst};
 
 fn put(q: *mut c_void, value: u32) -> BaseType_t {
@@ -170,4 +170,36 @@ fn a_delay_of_zero_yields() {
     let _kernel = boot();
     vTaskDelay(0);
     assert_ne!(SWITCHES.load(SeqCst), 0);
+}
+
+/// `stream_buffer.c` asserts on a NULL buffer; nothing moves for one here.
+#[test]
+fn a_null_stream_buffer_pointer_moves_nothing() {
+    let _kernel = boot();
+    for message in [0, 1] {
+        let b = xStreamBufferGenericCreate(32, 1, message, null_mut(), null_mut());
+        assert!(!b.is_null());
+        for n in [0, 4] {
+            // SAFETY: NULL is what is being asked about.
+            unsafe {
+                assert_eq!(xStreamBufferSend(b, null(), n, 5), 0);
+                assert_eq!(xStreamBufferSendFromISR(b, null(), n, null_mut()), 0);
+            }
+        }
+        assert_eq!(xStreamBufferBytesAvailable(b), 0);
+        let data = [1u8, 2, 3];
+        // SAFETY: three readable bytes; then NULL again.
+        unsafe {
+            assert_eq!(xStreamBufferSend(b, data.as_ptr().cast(), 3, 0), 3);
+            for n in [0, 4] {
+                assert_eq!(xStreamBufferReceive(b, null_mut(), n, 5), 0);
+                assert_eq!(xStreamBufferReceiveFromISR(b, null_mut(), n, null_mut()), 0);
+            }
+        }
+        let mut out = [0u8; 4];
+        // SAFETY: four writable bytes.
+        let got = unsafe { xStreamBufferReceive(b, out.as_mut_ptr().cast(), 4, 0) };
+        assert_eq!((got, out), (3, [1, 2, 3, 0]), "still there");
+        vStreamBufferDelete(b);
+    }
 }
