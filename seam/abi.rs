@@ -1787,13 +1787,19 @@ pub extern "C" fn xQueueSelectFromSet(
 /// `xQueueSelectFromSetFromISR`.
 #[no_mangle]
 pub extern "C" fn xQueueSelectFromSetFromISR(xQueueSet: *mut c_void) -> *mut c_void {
-    let Some(set) = queue_from_c(xQueueSet) else {
-        return core::ptr::null_mut();
+    // `queue.c`'s own body: a set is a queue of handles, so selecting from an
+    // interrupt is receiving from one. The TASK-side select was called here,
+    // which takes the task's critical section and its blocking path.
+    let mut member: *mut c_void = core::ptr::null_mut();
+    // SAFETY: a set's item is one handle, and `member` is one handle wide.
+    let _ = unsafe {
+        xQueueReceiveFromISR(
+            xQueueSet,
+            core::ptr::from_mut(&mut member).cast::<c_void>(),
+            core::ptr::null_mut(),
+        )
     };
-    match with_kernel(|k| k.queue_select_from_set(set, 0)) {
-        Some(Ok(Wait::Ready(Some(q)))) => queue_to_c(q),
-        _ => core::ptr::null_mut(),
-    }
+    member
 }
 
 // ===================================================== the event groups ==

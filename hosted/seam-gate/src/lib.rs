@@ -47,6 +47,12 @@ fn an_item_and_a_set_member_come_back_as_they_went_in() {
     assert_eq!(member, q);
     assert_eq!(xQueueSelectFromSet(set, 0), q);
     assert_eq!(take(q), (PD_PASS, 7));
+
+    assert_eq!(xQueueSelectFromSetFromISR(set), null_mut(), "nothing yet");
+    assert_eq!(put(q, 8), PD_PASS);
+    assert_eq!(xQueueSelectFromSetFromISR(set), q);
+    assert_eq!(xQueueSelectFromSetFromISR(set), null_mut());
+    assert_eq!(xQueueSelectFromSetFromISR(null_mut()), null_mut());
 }
 
 /// A deleted set's slot is reused, and what replaces it is not a set.
