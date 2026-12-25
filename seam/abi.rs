@@ -2501,7 +2501,11 @@ pub unsafe extern "C" fn xTimerCreate(
         Some(Ok(h)) => {
             TIMERS_MADE.fetch_add(1, Ordering::Relaxed);
             if let Some(slot) = TIMER_CALLBACKS.get(h.index() as usize) {
-                slot.store(pxCallbackFunction as usize, Ordering::Relaxed);
+                // `SeqCst`, though the daemon's load is not: the fence after
+                // it puts the callback before whatever the C stores the handle
+                // in, for another hart that starts the timer from there.
+                // Without it that hart's daemon can read zero and skip.
+                slot.store(pxCallbackFunction as usize, Ordering::SeqCst);
             }
             remember_timer_name(h.index() as usize, name);
             timer_to_c(h)
