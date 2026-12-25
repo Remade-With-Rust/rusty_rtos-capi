@@ -2402,6 +2402,9 @@ type TimerCallbackFunction_t = unsafe extern "C" fn(*mut c_void);
 /// A ring rather than a flag per timer, because two expiries of the same
 /// auto-reload timer are two callbacks and collapsing them would be a
 /// quiet fidelity loss.
+///
+/// `Relaxed` throughout: the daemon task writes the ring and the daemon task
+/// drains it, so there is no second party to order the slots against.
 const EXPIRY_RING: usize = 64;
 #[allow(clippy::declare_interior_mutable_const)]
 const NO_EXPIRY: AtomicU32 = AtomicU32::new(0);
@@ -2428,7 +2431,7 @@ pub fn note_timer_expiry(timer: rusty_rtos_core::handle::TimerHandle) {
     }
     let slot = (head as usize) % EXPIRY_RING;
     if let Some(cell) = EXPIRED.get(slot) {
-        cell.store(timer.to_raw(), Ordering::SeqCst);
+        cell.store(timer.to_raw(), Ordering::Relaxed);
         EXPIRY_HEAD.store(head.wrapping_add(1), Ordering::Relaxed);
     }
 }
@@ -2447,14 +2450,16 @@ pub fn drain_timer_expiries() {
         let Some(cell) = EXPIRED.get(slot) else {
             return;
         };
-        let raw = cell.load(Ordering::SeqCst);
+        let raw = cell.load(Ordering::Relaxed);
         EXPIRY_TAIL.store(tail.wrapping_add(1), Ordering::Relaxed);
 
         let timer = rusty_rtos_core::handle::TimerHandle::from_raw(raw);
         let Some(entry) = TIMER_CALLBACKS.get(timer.index() as usize) else {
             continue;
         };
-        let f = entry.load(Ordering::SeqCst);
+        // Written once, before `xTimerCreate` gives anybody the handle to
+        // start the timer with.
+        let f = entry.load(Ordering::Relaxed);
         if f == 0 {
             continue;
         }
@@ -2491,7 +2496,7 @@ pub unsafe extern "C" fn xTimerCreate(
         Some(Ok(h)) => {
             TIMERS_MADE.fetch_add(1, Ordering::Relaxed);
             if let Some(slot) = TIMER_CALLBACKS.get(h.index() as usize) {
-                slot.store(pxCallbackFunction as usize, Ordering::SeqCst);
+                slot.store(pxCallbackFunction as usize, Ordering::Relaxed);
             }
             remember_timer_name(h.index() as usize, name);
             timer_to_c(h)
