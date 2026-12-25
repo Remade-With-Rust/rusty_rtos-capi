@@ -1364,12 +1364,12 @@ pub unsafe extern "C" fn xTaskGenericNotifyWait(
     let mut spins = 0u32;
     NOTIFY_WAITS.fetch_add(1, Ordering::Relaxed);
     NOTIFY_LAST_TICKS.store(xTicksToWait, Ordering::Relaxed);
-    NOTIFY_LAST_AT.store(
-        with_kernel(|k| k.tick_count()).unwrap_or(0) as u32,
-        Ordering::Relaxed,
-    );
     loop {
         match with_kernel(|k| {
+            // The first attempt's own critical section, not one before it.
+            if spins == 0 {
+                NOTIFY_LAST_AT.store(k.tick_count() as u32, Ordering::Relaxed);
+            }
             k.notify_wait(index, ulBitsToClearOnEntry, ulBitsToClearOnExit, ticks)
         }) {
             Some(Ok(Wait::Ready((got, value)))) => {
