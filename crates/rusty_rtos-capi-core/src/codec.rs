@@ -94,13 +94,21 @@ pub fn item_from_bytes(src: &[u8]) -> u64 {
 /// Returns how many bytes were written, which is the caller's check that
 /// it sized the destination the way the queue was created.
 pub fn item_to_bytes(value: u64, dst: &mut [u8]) -> usize {
-    let buf = value.to_le_bytes();
-    let n = dst.len().min(8);
-    if let (Some(dst), Some(src)) = (dst.get_mut(..n), buf.get(..n)) {
-        dst.copy_from_slice(src);
-        return n;
+    // As `item_from_bytes`: fixed-width stores for the usual widths.
+    if let Ok(word) = <&mut [u8; 4]>::try_from(&mut *dst) {
+        *word = (value as u32).to_le_bytes();
+        return 4;
     }
-    0
+    if let Some(all) = dst.first_chunk_mut::<8>() {
+        *all = value.to_le_bytes();
+        return 8;
+    }
+    let mut rest = value;
+    for byte in dst.iter_mut() {
+        *byte = rest as u8;
+        rest >>= 8;
+    }
+    dst.len()
 }
 
 /// A queue SET holds the handles of its members, so its items are the one
