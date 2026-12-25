@@ -960,13 +960,21 @@ use rusty_rtos_capi_core::retry::SPIN_LIMIT;
 fn spin_guard(spins: &mut u32, what: &str) {
     *spins += 1;
     if *spins == SPIN_LIMIT {
-        crate::note!(
-            "CAPI SPIN -- {} retried {} times without progress: the retry loop is              spinning, not blocking.",
-            what,
-            SPIN_LIMIT
-        );
-        crate::die();
+        spinning(what);
     }
+}
+
+/// The report, out of line: the message's own set-up was hoisted into every
+/// blocking call's loop, for a line that prints once, on the way out.
+#[cold]
+#[inline(never)]
+fn spinning(what: &str) -> ! {
+    crate::note!(
+        "CAPI SPIN -- {} retried {} times without progress: the retry loop is              spinning, not blocking.",
+        what,
+        SPIN_LIMIT
+    );
+    crate::die();
 }
 
 /// `configASSERT` failing is the most valuable thing this cell can report:
