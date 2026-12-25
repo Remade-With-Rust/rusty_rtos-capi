@@ -2774,6 +2774,9 @@ pub unsafe extern "C" fn sprintf(
     if out.is_null() || format.is_null() {
         return -1;
     }
+    // Both only index a string in memory, and no object is longer than half
+    // the address space, so neither count can wrap and neither needs a
+    // saturating step.
     let mut written: usize = 0;
     let mut read: usize = 0;
     // SAFETY: both pointers are non-null and the C owns NUL-terminated
@@ -2784,19 +2787,19 @@ pub unsafe extern "C" fn sprintf(
             if ch == 0 {
                 break;
             }
-            read = read.saturating_add(1);
+            read = read.wrapping_add(1);
             if ch != b'%' as core::ffi::c_char {
                 *out.add(written) = ch;
-                written = written.saturating_add(1);
+                written = written.wrapping_add(1);
                 continue;
             }
             // A conversion. Skip a single `l` length modifier, which is the
             // only one `%lu` needs.
             let mut spec = *format.add(read);
-            read = read.saturating_add(1);
+            read = read.wrapping_add(1);
             if spec == b'l' as core::ffi::c_char {
                 spec = *format.add(read);
-                read = read.saturating_add(1);
+                read = read.wrapping_add(1);
             }
             let signed = match spec {
                 c if c == b'd' as core::ffi::c_char || c == b'i' as core::ffi::c_char => true,
@@ -2818,8 +2821,8 @@ pub unsafe extern "C" fn sprintf(
 #[cfg(target_os = "none")]
 fn write_u32(out: *mut core::ffi::c_char, at: usize, value: u32, signed: bool) -> usize {
     // Ten digits holds `u32::MAX`; the sign is written separately.
-    let mut digits = [0u8; 10];
-    let mut count = 0usize;
+    let mut digits = [b'0'; 10];
+    let mut leading = digits.len();
     let negative = signed && (value as i32) < 0;
     // `unsigned_abs` rather than a negation, so `i32::MIN` is not a special
     // case that panics in debug and wraps in release.
@@ -2828,12 +2831,11 @@ fn write_u32(out: *mut core::ffi::c_char, at: usize, value: u32, signed: bool) -
     } else {
         value
     };
-    loop {
-        let digit = (rest % 10) as u8;
-        if let Some(slot) = digits.get_mut(count) {
-            *slot = b'0'.saturating_add(digit);
-        }
-        count = count.saturating_add(1);
+    // Least significant first, from the end of the array, so what is left is
+    // the number in reading order behind `leading` unused places.
+    for slot in digits.iter_mut().rev() {
+        *slot = b'0' | (rest % 10) as u8;
+        leading = leading.wrapping_sub(1);
         rest /= 10;
         if rest == 0 {
             break;
@@ -2845,13 +2847,11 @@ fn write_u32(out: *mut core::ffi::c_char, at: usize, value: u32, signed: bool) -
     unsafe {
         if negative {
             *out.add(written) = b'-' as core::ffi::c_char;
-            written = written.saturating_add(1);
+            written = written.wrapping_add(1);
         }
-        // Most significant first: the loop above produced them backwards.
-        for index in (0..count).rev() {
-            let digit = digits.get(index).copied().unwrap_or(b'0');
+        for &digit in digits.iter().skip(leading) {
             *out.add(written) = digit as core::ffi::c_char;
-            written = written.saturating_add(1);
+            written = written.wrapping_add(1);
         }
     }
     written
@@ -2870,7 +2870,9 @@ pub unsafe extern "C" fn strlen(s: *const core::ffi::c_char) -> usize {
     let mut len = 0usize;
     // SAFETY: non-null and NUL-terminated, by the contract above.
     while unsafe { *s.add(len) } != 0 {
-        len = len.saturating_add(1);
+        // Cannot wrap: `len` indexes one object, and no object is longer
+        // than half the address space.
+        len = len.wrapping_add(1);
     }
     len
 }
