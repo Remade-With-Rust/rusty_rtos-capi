@@ -261,15 +261,19 @@ static ITEM_SIZES: [AtomicU32; crate::QUEUES] = [NO_SIZE; crate::QUEUES];
 ///
 /// `QueueSet.c` peeks the set -- `xQueuePeek( xQueueSet, &xReceivedHandle,
 /// 0 )` -- and compares the answer against the member handle it was given.
-#[allow(clippy::declare_interior_mutable_const)]
-const NOT_SET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static IS_SET: [core::sync::atomic::AtomicBool; crate::QUEUES] = [NOT_SET; crate::QUEUES];
+///
+/// So the item SIZE says it: a set is recorded as one more than the widest
+/// item, a size no queue can have. A copy has to bound the size anyway, and
+/// "wider than any item" is that same test -- where a flag in a second table
+/// was a second bounds check and a second load on every receive.
+const SET_ITEMS: u32 = MAX_ITEM_BYTES as u32 + 1;
 
 /// The bytes a set's item occupies on the C side: one `QueueHandle_t`.
 const SET_ITEM_BYTES: u32 =
     rusty_rtos_capi_core::codec::set_item_bytes(core::mem::size_of::<*mut c_void>()) as u32;
 
-/// Record what a NEW queue's items are, for every kind of queue there is.
+/// Record what a NEW queue's items are, for every kind of queue there is:
+/// their size, or [`SET_ITEMS`].
 ///
 /// Kernel slots are reused, so a creation that does not say what it made
 /// leaves its slot described as whatever was deleted from it: an ordinary
@@ -278,27 +282,12 @@ const SET_ITEM_BYTES: u32 =
 /// buffer. A semaphore's item size is zero, as `queue.c`'s is.
 ///
 /// `false` when the handle names no slot the seam knows.
-fn describe_items(queue: QueueHandle, bytes: u32, is_set: bool) -> bool {
-    let i = queue.index() as usize;
-    let (Some(size), Some(flag)) = (ITEM_SIZES.get(i), IS_SET.get(i)) else {
+fn describe_items(queue: QueueHandle, items: u32) -> bool {
+    let Some(size) = ITEM_SIZES.get(queue.index() as usize) else {
         return false;
     };
-    size.store(bytes, Ordering::SeqCst);
-    flag.store(is_set, Ordering::SeqCst);
+    size.store(items, Ordering::SeqCst);
     true
-}
-
-/// Translate one item read out of `queue` into what the C expects to see.
-///
-/// For an ordinary queue that is the value itself. For a SET it is a
-/// handle, and handles cross this seam as `to_raw() + 1` so that a valid
-/// one is never NULL -- while a NULL one stays NULL rather than being
-/// manufactured into `1`, which is the same rule `task_to_c` needed.
-fn item_for_c(queue: QueueHandle, value: u64) -> u64 {
-    match IS_SET.get(queue.index() as usize) {
-        Some(f) if f.load(Ordering::Relaxed) => rusty_rtos_capi_core::codec::set_item_to_c(value),
-        _ => value,
-    }
 }
 
 /// The widest item this seam can carry, and why.
@@ -562,7 +551,7 @@ pub extern "C" fn xQueueGenericCreate(
     // cannot lose a byte, and `UBaseType_t` is not the same width on every
     // port -- that is the whole reason it is spelled as a cast here rather
     // than assumed to fit.
-    if !describe_items(handle, uxItemSize as u32, false) {
+    if !describe_items(handle, uxItemSize as u32) {
         return core::ptr::null_mut();
     }
     QUEUES_MADE.fetch_add(1, Ordering::Relaxed);
@@ -659,7 +648,6 @@ pub unsafe extern "C" fn xQueueReceive(
     loop {
         match with_kernel(|k| k.queue_receive(queue, ticks)) {
             Some(Ok(Wait::Ready(value))) => {
-                let value = item_for_c(queue, value);
                 // SAFETY: the C side promised `uxItemSize` writable bytes.
                 unsafe { write_item(pvBuffer, value, size.load(Ordering::SeqCst)) };
                 RECVS_OK.fetch_add(1, Ordering::Relaxed);
@@ -726,7 +714,7 @@ pub extern "C" fn xQueueCreateCountingSemaphore(
 ) -> *mut c_void {
     match with_kernel(|k| k.semaphore_create_counting(uxMaxCount as usize, uxInitialCount as usize))
     {
-        Some(Ok(h)) if describe_items(h, 0, false) => queue_to_c(h),
+        Some(Ok(h)) if describe_items(h, 0) => queue_to_c(h),
         _ => core::ptr::null_mut(),
     }
 }
@@ -743,7 +731,7 @@ pub extern "C" fn xQueueCreateMutex(ucQueueType: u8) -> *mut c_void {
         with_kernel(|k| k.mutex_create())
     };
     match made {
-        Some(Ok(h)) if describe_items(h, 0, false) => queue_to_c(h),
+        Some(Ok(h)) if describe_items(h, 0) => queue_to_c(h),
         _ => core::ptr::null_mut(),
     }
 }
@@ -825,7 +813,6 @@ pub unsafe extern "C" fn xQueuePeek(
     loop {
         match with_kernel(|k| k.queue_peek(queue, ticks)) {
             Some(Ok(Wait::Ready(value))) => {
-                let value = item_for_c(queue, value);
                 // SAFETY: the C promised `uxItemSize` writable bytes.
                 unsafe { write_item(pvBuffer, value, size.load(Ordering::SeqCst)) };
                 return PD_PASS;
@@ -1060,31 +1047,48 @@ fn queue_to_c(handle: QueueHandle) -> *mut c_void {
 /// Read up to eight bytes of a C item into the `u64` a Kairos queue holds.
 ///
 /// # Safety
-/// `src` must point at `bytes` readable bytes, and `bytes` must be <= 8.
-unsafe fn read_item(src: *const c_void, bytes: u32) -> u64 {
-    let n = (bytes as usize).min(8);
+/// `src` is NULL or points at the readable bytes `items` describes: a size,
+/// or [`SET_ITEMS`] for one handle.
+unsafe fn read_item(src: *const c_void, items: u32) -> u64 {
+    let n = if items > MAX_ITEM_BYTES as u32 {
+        SET_ITEM_BYTES
+    } else {
+        items
+    };
     if src.is_null() || n == 0 {
         return 0;
     }
-    // SAFETY: the caller promised `bytes` readable bytes, and `n` is that
-    // capped at the slot width. The DECISION -- little-endian, zero
-    // extended, never wider than the slot -- belongs to `codec` and is
-    // tested there; this line is only the pointer.
-    let bytes = unsafe { core::slice::from_raw_parts(src.cast::<u8>(), n) };
+    // SAFETY: the caller promised these bytes, and `n` is never above the
+    // slot width. The DECISION -- little-endian, zero extended, never wider
+    // than the slot -- belongs to `codec` and is tested there; this line is
+    // only the pointer.
+    let bytes = unsafe { core::slice::from_raw_parts(src.cast::<u8>(), n as usize) };
     rusty_rtos_capi_core::codec::item_from_bytes(bytes)
 }
 
-/// The inverse.
+/// The inverse, with the one translation an item can need.
+///
+/// For an ordinary queue the bytes are the value itself. For a SET it is a
+/// handle, and handles cross this seam as `to_raw() + 1` so that a valid
+/// one is never NULL -- while a NULL one stays NULL rather than being
+/// manufactured into `1`, which is the same rule `task_to_c` needed.
 ///
 /// # Safety
-/// `dst` must point at `bytes` writable bytes, and `bytes` must be <= 8.
-unsafe fn write_item(dst: *mut c_void, value: u64, bytes: u32) {
-    let n = (bytes as usize).min(8);
+/// `dst` is NULL or points at the writable bytes `items` describes.
+unsafe fn write_item(dst: *mut c_void, value: u64, items: u32) {
+    let (value, n) = if items > MAX_ITEM_BYTES as u32 {
+        (
+            rusty_rtos_capi_core::codec::set_item_to_c(value),
+            SET_ITEM_BYTES,
+        )
+    } else {
+        (value, items)
+    };
     if dst.is_null() || n == 0 {
         return;
     }
     // SAFETY: as `read_item`, in the other direction.
-    let out = unsafe { core::slice::from_raw_parts_mut(dst.cast::<u8>(), n) };
+    let out = unsafe { core::slice::from_raw_parts_mut(dst.cast::<u8>(), n as usize) };
     rusty_rtos_capi_core::codec::item_to_bytes(value, out);
 }
 
@@ -1586,7 +1590,6 @@ pub unsafe extern "C" fn xQueueReceiveFromISR(
     };
     match with_kernel(|k| k.queue_receive_from_isr(q)) {
         Some(Ok((value, woken))) => {
-            let value = item_for_c(q, value);
             // SAFETY: the C promised `uxItemSize` writable bytes.
             unsafe { write_item(pvBuffer, value, size.load(Ordering::SeqCst)) };
             // SAFETY: the caller's own flag, if it passed one.
@@ -1611,7 +1614,6 @@ pub unsafe extern "C" fn xQueuePeekFromISR(
     };
     match with_kernel(|k| k.queue_peek_from_isr(q)) {
         Some(Ok(value)) => {
-            let value = item_for_c(q, value);
             // SAFETY: the C promised `uxItemSize` writable bytes.
             unsafe { write_item(pvBuffer, value, size.load(Ordering::SeqCst)) };
             PD_PASS
@@ -1717,7 +1719,7 @@ pub extern "C" fn xQueueCreateSet(uxEventQueueLength: UBaseType_t) -> *mut c_voi
             // other queue -- and without one every `xQueuePeek` on it
             // copied ZERO bytes and reported `pdPASS`, leaving the caller's
             // handle at whatever it already held.
-            if !describe_items(h, SET_ITEM_BYTES, true) {
+            if !describe_items(h, SET_ITEMS) {
                 return core::ptr::null_mut();
             }
             QUEUES_MADE.fetch_add(1, Ordering::Relaxed);
