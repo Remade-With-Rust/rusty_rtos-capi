@@ -95,6 +95,11 @@ type TaskFunction_t = unsafe extern "C" fn(*mut c_void);
 /// process died with an access violation before a single line of C ran.
 /// Nothing in the type system objected, because on the cell it was written
 /// for the two widths were the same.
+///
+/// The stores are `Relaxed` because `xTaskCreate` makes both inside the
+/// cell's critical section. The only reader that acts on them is the task's
+/// own trampoline, and whoever dispatches the task has taken that section
+/// since, on this core or another.
 struct CEntry {
     func: AtomicUsize,
     param: AtomicUsize,
@@ -481,8 +486,8 @@ pub unsafe extern "C" fn xTaskCreate(
         let Some(entry) = C_ENTRIES.get(index) else {
             return None;
         };
-        entry.func.store(pxTaskCode as usize, Ordering::SeqCst);
-        entry.param.store(pvParameters as usize, Ordering::SeqCst);
+        entry.func.store(pxTaskCode as usize, Ordering::Relaxed);
+        entry.param.store(pvParameters as usize, Ordering::Relaxed);
 
         if !arm_task(handle, c_task_trampoline) {
             return None;
