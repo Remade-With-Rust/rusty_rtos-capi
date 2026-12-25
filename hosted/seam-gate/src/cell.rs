@@ -65,7 +65,6 @@ fn take_switch() {
 }
 
 /// Run `hook` at the next switch.
-#[allow(dead_code)]
 pub fn on_switch(hook: fn()) {
     ON_SWITCH.store(hook as usize, SeqCst);
 }

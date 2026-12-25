@@ -492,6 +492,13 @@ pub unsafe extern "C" fn xTaskCreate(
         if !arm_task(handle, c_task_trampoline) {
             return None;
         }
+        // Before the section ends, because a task that outranks this one
+        // runs there and may look at its own handle: `tasks.c` writes it
+        // before the task joins the ready list.
+        if !pxCreatedTask.is_null() {
+            // SAFETY: the C side gave us somewhere to write the handle.
+            unsafe { *pxCreatedTask = task_to_c(handle) };
+        }
         Some(handle)
     });
     let Some(handle) = armed else {
@@ -507,10 +514,6 @@ pub unsafe extern "C" fn xTaskCreate(
         );
     }
 
-    if !pxCreatedTask.is_null() {
-        // SAFETY: the C side gave us somewhere to write the handle.
-        unsafe { *pxCreatedTask = (handle.to_raw() as usize + 1) as *mut c_void };
-    }
     TASKS_MADE.fetch_add(1, Ordering::Relaxed);
     PD_PASS
 }

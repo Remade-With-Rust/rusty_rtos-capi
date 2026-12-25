@@ -14,6 +14,7 @@ pub(crate) use cell::*;
 use abi::*;
 use core::ffi::c_void;
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::SeqCst};
 
 fn put(q: *mut c_void, value: u32) -> BaseType_t {
     // SAFETY: a four-byte item, read by a queue made for four bytes.
@@ -128,4 +129,37 @@ fn a_notification_answers_the_value_it_replaces() {
         assert_eq!(notify(nobody, 0, 0, 0), (PD_FAIL, 0), "no such task");
         assert_eq!(notify(me, 0, 0, 5), (PD_FAIL, 77), "no such action");
     }
+}
+
+unsafe extern "C" fn returns(_: *mut c_void) {}
+
+/// `xTaskCreate` of a task at `priority`, with somewhere to write the handle.
+fn create(priority: u32, out: *mut *mut c_void) -> BaseType_t {
+    // SAFETY: a NUL-terminated name, and `out` is NULL or writable.
+    unsafe {
+        xTaskCreate(
+            returns,
+            c"made".as_ptr(),
+            128,
+            null_mut(),
+            priority as _,
+            out,
+        )
+    }
+}
+
+/// A new task that outranks its creator runs before `xTaskCreate` returns, and
+/// `tasks.c` has written the handle by then.
+#[test]
+fn a_new_task_finds_its_own_handle_already_written() {
+    static HANDLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    let _kernel = boot();
+    HANDLE.store(null_mut(), SeqCst);
+    on_switch(|| SEEN.store(HANDLE.load(SeqCst) as usize, SeqCst));
+    assert_eq!(create(4, HANDLE.as_ptr()), PD_PASS);
+    assert_eq!(SWITCHES.load(SeqCst), 1, "it outranks us");
+    let made = HANDLE.load(SeqCst);
+    assert!(!made.is_null());
+    assert_eq!(SEEN.load(SeqCst), made as usize);
 }
