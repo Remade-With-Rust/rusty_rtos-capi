@@ -245,6 +245,11 @@ extern "C" fn c_task_trampoline(index: usize) -> ! {
 
 /// Per-queue item size, because a Kairos queue carries a `u64` and a
 /// FreeRTOS queue copies `uxItemSize` bytes. See [`x_queue_generic_create`].
+///
+/// Read `Relaxed`. The size is written once, before the creating call gives
+/// the C the handle, so whatever let another task have the handle also lets
+/// it have the size -- `queue.c`'s own `uxItemSize` is a plain field on the
+/// same argument. A `SeqCst` load was two fences on every send and receive.
 #[allow(clippy::declare_interior_mutable_const)]
 const NO_SIZE: AtomicU32 = AtomicU32::new(0);
 static ITEM_SIZES: [AtomicU32; crate::QUEUES] = [NO_SIZE; crate::QUEUES];
@@ -577,7 +582,7 @@ pub unsafe extern "C" fn xQueueGenericSend(
     };
     // SAFETY: the C side promised `uxItemSize` readable bytes, and
     // `xQueueGenericCreate` refused anything wider than eight.
-    let value = unsafe { read_item(pvItemToQueue, size.load(Ordering::SeqCst)) };
+    let value = unsafe { read_item(pvItemToQueue, size.load(Ordering::Relaxed)) };
 
     // `xQueueSend`, `xQueueSendToFront` and `xQueueOverwrite` are all
     // macros over this one function, separated only by `xCopyPosition`, so
@@ -649,7 +654,7 @@ pub unsafe extern "C" fn xQueueReceive(
         match with_kernel(|k| k.queue_receive(queue, ticks)) {
             Some(Ok(Wait::Ready(value))) => {
                 // SAFETY: the C side promised `uxItemSize` writable bytes.
-                unsafe { write_item(pvBuffer, value, size.load(Ordering::SeqCst)) };
+                unsafe { write_item(pvBuffer, value, size.load(Ordering::Relaxed)) };
                 RECVS_OK.fetch_add(1, Ordering::Relaxed);
                 return PD_PASS;
             }
@@ -814,7 +819,7 @@ pub unsafe extern "C" fn xQueuePeek(
         match with_kernel(|k| k.queue_peek(queue, ticks)) {
             Some(Ok(Wait::Ready(value))) => {
                 // SAFETY: the C promised `uxItemSize` writable bytes.
-                unsafe { write_item(pvBuffer, value, size.load(Ordering::SeqCst)) };
+                unsafe { write_item(pvBuffer, value, size.load(Ordering::Relaxed)) };
                 return PD_PASS;
             }
             Some(Ok(Wait::Blocked)) => {
@@ -1548,7 +1553,7 @@ pub unsafe extern "C" fn xQueueGenericSendFromISR(
         return ERR_QUEUE_FULL;
     };
     // SAFETY: the C promised `uxItemSize` readable bytes.
-    let value = unsafe { read_item(pvItemToQueue, size.load(Ordering::SeqCst)) };
+    let value = unsafe { read_item(pvItemToQueue, size.load(Ordering::Relaxed)) };
     // As the task-side form: every position decoded, none inferred.
     let position = match CopyPosition::decode(xCopyPosition) {
         Some(CopyPosition::Overwrite) => {
@@ -1591,7 +1596,7 @@ pub unsafe extern "C" fn xQueueReceiveFromISR(
     match with_kernel(|k| k.queue_receive_from_isr(q)) {
         Some(Ok((value, woken))) => {
             // SAFETY: the C promised `uxItemSize` writable bytes.
-            unsafe { write_item(pvBuffer, value, size.load(Ordering::SeqCst)) };
+            unsafe { write_item(pvBuffer, value, size.load(Ordering::Relaxed)) };
             // SAFETY: the caller's own flag, if it passed one.
             unsafe { set_woken(pxHigherPriorityTaskWoken, woken) };
             PD_PASS
@@ -1615,7 +1620,7 @@ pub unsafe extern "C" fn xQueuePeekFromISR(
     match with_kernel(|k| k.queue_peek_from_isr(q)) {
         Some(Ok(value)) => {
             // SAFETY: the C promised `uxItemSize` writable bytes.
-            unsafe { write_item(pvBuffer, value, size.load(Ordering::SeqCst)) };
+            unsafe { write_item(pvBuffer, value, size.load(Ordering::Relaxed)) };
             PD_PASS
         }
         _ => PD_FAIL,
