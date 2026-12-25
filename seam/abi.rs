@@ -1459,18 +1459,22 @@ pub unsafe extern "C" fn xTaskGenericNotifyFromISR(
     let (Some(task), Some(action)) = (task_from_c(xTaskToNotify), notify_action(eAction)) else {
         return PD_FAIL;
     };
-    if !pulPreviousNotificationValue.is_null() {
-        let previous = with_kernel(|k| k.notify_value(Some(task), uxIndexToNotify as usize));
-        // SAFETY: the C gave us somewhere to write it.
-        unsafe {
-            *pulPreviousNotificationValue = match previous {
-                Some(Ok(v)) => v,
-                _ => 0,
-            }
+    let index = uxIndexToNotify as usize;
+    let notified = if pulPreviousNotificationValue.is_null() {
+        with_kernel(|k| k.notify_from_isr(task, index, ulValue, action))
+    } else {
+        // One critical section for both, as [`xTaskGenericNotify`].
+        let queried = with_kernel(|k| k.notify_and_query_from_isr(task, index, ulValue, action));
+        let (previous, outcome) = match queried {
+            Some(Ok((ok, v, woken))) => (v, Some(Ok((ok, woken)))),
+            _ => (0, None),
         };
-    }
+        // SAFETY: the C gave us somewhere to write it.
+        unsafe { *pulPreviousNotificationValue = previous };
+        outcome
+    };
     NOTIFY_ISR_CALLS.fetch_add(1, Ordering::Relaxed);
-    match with_kernel(|k| k.notify_from_isr(task, uxIndexToNotify as usize, ulValue, action)) {
+    match notified {
         Some(Ok((delivered, woken))) => {
             if delivered {
                 NOTIFY_ISR_DELIVERED.fetch_add(1, Ordering::Relaxed);
