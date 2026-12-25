@@ -527,9 +527,8 @@ pub unsafe extern "C" fn xTaskCreate(
 /// which is exactly what the C expects and what a stackless task cannot do.
 #[no_mangle]
 pub extern "C" fn vTaskDelay(xTicksToDelay: TickType_t) {
-    if xTicksToDelay == 0 {
-        return;
-    }
+    // Zero is not "return at once": "a delay time of zero just forces a
+    // reschedule", and the kernel's `delay` does the same.
     DELAYS.fetch_add(1, Ordering::Relaxed);
     let _ = with_kernel(|k| k.delay(u64::from(xTicksToDelay)));
     crate::yield_now();

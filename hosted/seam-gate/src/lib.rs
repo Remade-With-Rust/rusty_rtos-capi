@@ -163,3 +163,11 @@ fn a_new_task_finds_its_own_handle_already_written() {
     assert!(!made.is_null());
     assert_eq!(SEEN.load(SeqCst), made as usize);
 }
+
+/// "A delay time of zero just forces a reschedule" (`tasks.c`).
+#[test]
+fn a_delay_of_zero_yields() {
+    let _kernel = boot();
+    vTaskDelay(0);
+    assert_ne!(SWITCHES.load(SeqCst), 0);
+}
