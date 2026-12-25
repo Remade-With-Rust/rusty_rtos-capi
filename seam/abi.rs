@@ -1319,27 +1319,34 @@ pub unsafe extern "C" fn xTaskGenericNotify(
     };
     // `xTaskNotifyAndQuery` is this function with the out-parameter, and
     // it must answer the value the notification is about to REPLACE --
-    // `TaskNotify.c:373` asserts on it. Read it BEFORE notifying.
-    if !pulPreviousNotificationValue.is_null() {
-        let previous = with_kernel(|k| k.notify_value(Some(task), uxIndexToNotify as usize));
-        // SAFETY: the C gave us somewhere to write it.
-        unsafe {
-            *pulPreviousNotificationValue = match previous {
-                Some(Ok(v)) => v,
-                _ => 0,
-            }
+    // `TaskNotify.c:373` asserts on it. The kernel reads it and notifies in
+    // ONE critical section, as the C does: read in a section of its own, it
+    // could be a value that another task had replaced in between.
+    let index = uxIndexToNotify as usize;
+    let notified = if pulPreviousNotificationValue.is_null() {
+        matches!(
+            with_kernel(|k| k.notify(task, index, ulValue, action)),
+            Some(Ok(true))
+        )
+    } else {
+        let (ok, previous) = match with_kernel(|k| k.notify_and_query(task, index, ulValue, action))
+        {
+            Some(Ok(answer)) => answer,
+            _ => (false, 0),
         };
-    }
+        // SAFETY: the C gave us somewhere to write it.
+        unsafe { *pulPreviousNotificationValue = previous };
+        ok
+    };
     // The kernel's `bool` is the ANSWER, not a formality: with
     // `eSetValueWithoutOverwrite` a notification that is already pending
     // makes this fail, and `TaskNotify.c:204` asserts exactly that.
     // Discarding it returned pdPASS for a notification that never landed.
-    match with_kernel(|k| k.notify(task, uxIndexToNotify as usize, ulValue, action)) {
-        Some(Ok(true)) => {
-            crate::yield_now();
-            PD_PASS
-        }
-        _ => PD_FAIL,
+    if notified {
+        crate::yield_now();
+        PD_PASS
+    } else {
+        PD_FAIL
     }
 }
 

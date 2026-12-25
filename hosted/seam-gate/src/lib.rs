@@ -93,3 +93,39 @@ fn a_semaphore_in_a_reused_slot_writes_no_item() {
         }
     }
 }
+
+/// `xTaskNotifyAndQuery` answers the value being replaced, or zero with a
+/// refusal when there is no such task or slot.
+#[test]
+fn a_notification_answers_the_value_it_replaces() {
+    let _kernel = boot();
+    let me = xTaskGetCurrentTaskHandle();
+    let task_side = |t, slot, value, action| {
+        let mut was = 77u32;
+        // SAFETY: `was` is writable.
+        let ok = unsafe { xTaskGenericNotify(t, slot, value, action, &mut was) };
+        (ok, was)
+    };
+    let isr_side = |t, slot, value, action| {
+        let (mut was, mut woken) = (77u32, 0);
+        // SAFETY: both are writable.
+        let ok = unsafe { xTaskGenericNotifyFromISR(t, slot, value, action, &mut was, &mut woken) };
+        (ok, was)
+    };
+    let nobody = (me as usize + 9) as *mut c_void;
+    for (base, notify) in [
+        (10, &task_side as &dyn Fn(_, _, _, _) -> _),
+        (20, &isr_side),
+    ] {
+        assert_eq!(
+            notify(me, 1, base, 3),
+            (PD_PASS, base - 10 + (base == 20) as u32)
+        );
+        assert_eq!(notify(me, 1, 99, 4), (PD_FAIL, base), "one is pending");
+        assert_eq!(notify(me, 1, 0, 2), (PD_PASS, base));
+        assert_eq!(notify(me, 1, 0, 0), (PD_PASS, base + 1));
+        assert_eq!(notify(me, 3, 0, 0), (PD_FAIL, 0), "no such slot");
+        assert_eq!(notify(nobody, 0, 0, 0), (PD_FAIL, 0), "no such task");
+        assert_eq!(notify(me, 0, 0, 5), (PD_FAIL, 77), "no such action");
+    }
+}
