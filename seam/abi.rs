@@ -964,6 +964,21 @@ fn spin_guard(spins: &mut u32, what: &str) {
     }
 }
 
+/// [`spin_guard`] and the yield in one cold call, answering the new count.
+///
+/// For the stream buffers, whose calls hold so much across the kernel call
+/// that an in-line wait cost every one that did not wait. It is NOT used by
+/// the queue and notification calls: measured there it took 1 to 16
+/// instructions off a call that did not wait and put 16 to 26 on one that
+/// did.
+#[cold]
+#[inline(never)]
+fn wait_again(mut spins: u32, what: &str) -> u32 {
+    spin_guard(&mut spins, what);
+    crate::yield_now();
+    spins
+}
+
 /// The report, out of line: the message's own set-up was hoisted into every
 /// blocking call's loop, for a line that prints once, on the way out.
 #[cold]
@@ -2074,11 +2089,10 @@ pub unsafe extern "C" fn xStreamBufferSend(
         match with_kernel(|k| k.stream_buffer_send(b, data, ticks)) {
             Some(Ok(Wait::Ready(n))) => return n,
             Some(Ok(Wait::Blocked)) => {
-                spin_guard(&mut spins, "xStreamBufferSend");
                 if ticks == 0 {
                     return 0;
                 }
-                crate::yield_now();
+                spins = wait_again(spins, "xStreamBufferSend");
             }
             _ => return 0,
         }
@@ -2153,11 +2167,10 @@ pub unsafe extern "C" fn xStreamBufferReceive(
                 return n;
             }
             Ok(Wait::Blocked) => {
-                spin_guard(&mut spins, "xStreamBufferReceive");
                 if ticks == 0 {
                     return 0;
                 }
-                crate::yield_now();
+                spins = wait_again(spins, "xStreamBufferReceive");
             }
             Err(_) => return 0,
         }
