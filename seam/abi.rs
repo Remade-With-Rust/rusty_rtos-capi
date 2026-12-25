@@ -1146,7 +1146,9 @@ unsafe fn c_str<'a>(name: *const core::ffi::c_char, limit: usize) -> &'a str {
     }
     // SAFETY: `len` bytes are readable, by the loop above.
     let bytes = unsafe { core::slice::from_raw_parts(name.cast::<u8>(), len) };
-    rusty_rtos_capi_core::cstr::name_from(bytes, limit)
+    // `text_from`, not `name_from`: the loop above has already found the NUL
+    // and the ceiling, and `name_from` would look for both again.
+    rusty_rtos_capi_core::cstr::text_from(bytes)
 }
 
 // ============================================================ the tasks ==
