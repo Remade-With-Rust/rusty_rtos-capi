@@ -74,16 +74,18 @@ pub const fn item_size_fits(ux_item_size: UBaseType_t) -> bool {
 /// of the slot are zero rather than whatever was there before.
 #[must_use]
 pub fn item_from_bytes(src: &[u8]) -> u64 {
-    let mut buf = [0u8; 8];
-    let n = src.len().min(8);
-    // `get` both sides, though `n` is a minimum of both lengths: the
-    // house rule is that a slice index is never bare, and a codec is the
-    // last place to make an exception for an argument that "obviously"
-    // fits.
-    if let (Some(dst), Some(src)) = (buf.get_mut(..n), src.get(..n)) {
-        dst.copy_from_slice(src);
+    // The widths a C item nearly always has are fixed-size loads. The rest
+    // walk the bytes from the top; neither needs the zeroed buffer, the
+    // variable-length `memcpy` and its call that a slice copy lowers to.
+    if let Ok(word) = <[u8; 4]>::try_from(src) {
+        return u64::from(u32::from_le_bytes(word));
     }
-    u64::from_le_bytes(buf)
+    if let Some(all) = src.first_chunk::<8>() {
+        return u64::from_le_bytes(*all);
+    }
+    src.iter()
+        .rev()
+        .fold(0, |value, byte| (value << 8) | u64::from(*byte))
 }
 
 /// Write one queue item into the C's buffer, copying exactly the bytes the
@@ -225,6 +227,27 @@ mod tests {
         let mut dst = [0xAAu8; 4];
         assert_eq!(item_to_bytes(u64::MAX, &mut dst), 4);
         assert_eq!(dst, [0xff; 4]);
+    }
+
+    /// The plain forms the codec's fast paths must agree with, at every
+    /// width including the ones wider than a slot.
+    #[test]
+    fn the_codec_is_a_little_endian_copy_at_every_width() {
+        let src: [u8; 12] = core::array::from_fn(|i| 0x81 + 9 * i as u8);
+        for width in 0..=12usize {
+            let n = width.min(8);
+            let mut padded = [0u8; 8];
+            padded[..n].copy_from_slice(&src[..n]);
+            let value = u64::from_le_bytes(padded);
+            assert_eq!(item_from_bytes(&src[..width]), value, "read {width}");
+
+            let value = u64::from_le_bytes(src[..8].try_into().unwrap());
+            let mut dst = [0xEEu8; 12];
+            let mut want = dst;
+            want[..n].copy_from_slice(&src[..n]);
+            assert_eq!(item_to_bytes(value, &mut dst[..width]), n);
+            assert_eq!(dst, want, "write {width}");
+        }
     }
 
     /// K6 defect 5. A set's items are handles and were being copied raw,
