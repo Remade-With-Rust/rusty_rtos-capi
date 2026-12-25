@@ -2565,13 +2565,16 @@ pub unsafe extern "C" fn xTimerGenericCommandFromISR(
         return PD_FAIL;
     };
     let value = u64::from(xOptionalValue);
-    let done = match xCommandID {
-        6 => with_kernel(|k| k.timer_start_from_isr(t)),
-        7 => with_kernel(|k| k.timer_reset_from_isr(t)),
-        8 => with_kernel(|k| k.timer_stop_from_isr(t)),
-        9 => with_kernel(|k| k.timer_change_period_from_isr(t, value)),
-        _ => return PD_FAIL,
-    };
+    if !(6..=9).contains(&xCommandID) {
+        return PD_FAIL;
+    }
+    let done = with_kernel(|k| match xCommandID {
+        6 => k.timer_start_from_isr(t),
+        7 => k.timer_reset_from_isr(t),
+        8 => k.timer_stop_from_isr(t),
+        // 9: everything else was turned away above.
+        _ => k.timer_change_period_from_isr(t, value),
+    });
     match done {
         Some(Ok((true, woken))) => {
             // SAFETY: the caller's own flag, if it passed one.
