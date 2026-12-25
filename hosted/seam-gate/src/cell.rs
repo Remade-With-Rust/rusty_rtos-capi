@@ -188,7 +188,11 @@ pub fn yield_now() {
     take_switch();
 }
 
-pub fn arm_task(_: TaskHandle, _entry: extern "C" fn(usize) -> !) -> bool {
+/// The entry point the seam last armed a task with, or zero.
+pub static ENTRY: AtomicUsize = AtomicUsize::new(0);
+
+pub fn arm_task(_: TaskHandle, entry: extern "C" fn(usize) -> !) -> bool {
+    ENTRY.store(entry as usize, SeqCst);
     true
 }
 
@@ -196,7 +200,18 @@ pub fn where_it_runs(_: usize) -> usize {
     0
 }
 
+/// Set by a test that expects [`die`], which a panic could not report: it
+/// would have to unwind out of an `extern "C"` function.
+pub static EXPECT_DEATH: AtomicBool = AtomicBool::new(false);
+pub static DIED: AtomicBool = AtomicBool::new(false);
+
 pub fn die() -> ! {
+    if EXPECT_DEATH.load(SeqCst) {
+        DIED.store(true, SeqCst);
+        loop {
+            std::thread::park();
+        }
+    }
     panic!("the seam called die()")
 }
 

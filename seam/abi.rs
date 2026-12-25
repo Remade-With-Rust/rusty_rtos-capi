@@ -241,11 +241,12 @@ extern "C" fn c_task_trampoline(index: usize) -> ! {
         let f: TaskFunction_t = unsafe { core::mem::transmute(func) };
         unsafe { f(param as *mut c_void) };
     }
-    // A FreeRTOS task that returns is a bug; the C kernel deletes it. There
-    // is nothing to return to, so park rather than fall off the end.
-    loop {
-        core::hint::spin_loop();
-    }
+    // A task that returns is a bug in the C, and there is nothing to return
+    // to. The Cortex-M port's `prvTaskExitError` fails a `configASSERT` and
+    // stops; a silent spin here starved every lower priority instead.
+    crate::note!("CAPI TASK RETURNED -- slot {} func={:#010x}", index, func);
+    report_tasks();
+    crate::die();
 }
 
 /// Per-queue item size, because a Kairos queue carries a `u64` and a

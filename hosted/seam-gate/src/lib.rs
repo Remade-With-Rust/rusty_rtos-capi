@@ -203,3 +203,36 @@ fn a_null_stream_buffer_pointer_moves_nothing() {
         vStreamBufferDelete(b);
     }
 }
+
+/// The Cortex-M port's `prvTaskExitError` asserts and stops.
+#[test]
+fn a_task_that_returns_is_reported() {
+    let _kernel = boot();
+    let mut task = null_mut();
+    assert_eq!(create(1, &mut task), PD_PASS);
+    let index = (task as usize - 1) & 0xffff;
+    // SAFETY: only `arm_task` stores here, and it stores this type.
+    let entry: extern "C" fn(usize) -> ! = unsafe { core::mem::transmute(ENTRY.load(SeqCst)) };
+    EXPECT_DEATH.store(true, SeqCst);
+    std::thread::spawn(move || entry(index));
+    for _ in 0..500 {
+        if DIED.load(SeqCst) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    EXPECT_DEATH.store(false, SeqCst);
+    assert!(DIED.load(SeqCst), "it spun instead");
+}
+
+/// `portBYTE_ALIGNMENT`: C stores a `u64` in what `pvPortMalloc` gives it.
+#[test]
+fn allocated_memory_is_aligned() {
+    let _kernel = boot();
+    for size in [1, 7, 8, 24, 100] {
+        let p = pvPortMalloc(size);
+        assert!(!p.is_null());
+        assert_eq!(p as usize % 8, 0);
+        vPortFree(p);
+    }
+}
