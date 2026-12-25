@@ -269,6 +269,25 @@ static IS_SET: [core::sync::atomic::AtomicBool; crate::QUEUES] = [NOT_SET; crate
 const SET_ITEM_BYTES: u32 =
     rusty_rtos_capi_core::codec::set_item_bytes(core::mem::size_of::<*mut c_void>()) as u32;
 
+/// Record what a NEW queue's items are, for every kind of queue there is.
+///
+/// Kernel slots are reused, so a creation that does not say what it made
+/// leaves its slot described as whatever was deleted from it: an ordinary
+/// queue in a dead set's slot had every item answered plus one, and a
+/// semaphore in a dead queue's slot wrote eight bytes over the caller's
+/// buffer. A semaphore's item size is zero, as `queue.c`'s is.
+///
+/// `false` when the handle names no slot the seam knows.
+fn describe_items(queue: QueueHandle, bytes: u32, is_set: bool) -> bool {
+    let i = queue.index() as usize;
+    let (Some(size), Some(flag)) = (ITEM_SIZES.get(i), IS_SET.get(i)) else {
+        return false;
+    };
+    size.store(bytes, Ordering::SeqCst);
+    flag.store(is_set, Ordering::SeqCst);
+    true
+}
+
 /// Translate one item read out of `queue` into what the C expects to see.
 ///
 /// For an ordinary queue that is the value itself. For a SET it is a
@@ -538,15 +557,14 @@ pub extern "C" fn xQueueGenericCreate(
         );
         return core::ptr::null_mut();
     };
-    let Some(size) = ITEM_SIZES.get(handle.index() as usize) else {
-        return core::ptr::null_mut();
-    };
     // `ITEM_SIZES` is `u32` because `MAX_ITEM_BYTES` is eight and
     // `xQueueGenericCreate` has already refused anything wider. The cast
     // cannot lose a byte, and `UBaseType_t` is not the same width on every
     // port -- that is the whole reason it is spelled as a cast here rather
     // than assumed to fit.
-    size.store(uxItemSize as u32, Ordering::SeqCst);
+    if !describe_items(handle, uxItemSize as u32, false) {
+        return core::ptr::null_mut();
+    }
     QUEUES_MADE.fetch_add(1, Ordering::Relaxed);
     queue_to_c(handle)
 }
@@ -708,7 +726,7 @@ pub extern "C" fn xQueueCreateCountingSemaphore(
 ) -> *mut c_void {
     match with_kernel(|k| k.semaphore_create_counting(uxMaxCount as usize, uxInitialCount as usize))
     {
-        Some(Ok(h)) => queue_to_c(h),
+        Some(Ok(h)) if describe_items(h, 0, false) => queue_to_c(h),
         _ => core::ptr::null_mut(),
     }
 }
@@ -725,7 +743,7 @@ pub extern "C" fn xQueueCreateMutex(ucQueueType: u8) -> *mut c_void {
         with_kernel(|k| k.mutex_create())
     };
     match made {
-        Some(Ok(h)) => queue_to_c(h),
+        Some(Ok(h)) if describe_items(h, 0, false) => queue_to_c(h),
         _ => core::ptr::null_mut(),
     }
 }
@@ -1695,16 +1713,12 @@ pub extern "C" fn xQueueTakeMutexRecursive(
 pub extern "C" fn xQueueCreateSet(uxEventQueueLength: UBaseType_t) -> *mut c_void {
     match with_kernel(|k| k.queue_create_set(uxEventQueueLength as usize)) {
         Some(Ok(h)) => {
-            let i = h.index() as usize;
             // A set is a queue of handles, so it has an item size like any
             // other queue -- and without one every `xQueuePeek` on it
             // copied ZERO bytes and reported `pdPASS`, leaving the caller's
             // handle at whatever it already held.
-            if let Some(size) = ITEM_SIZES.get(i) {
-                size.store(SET_ITEM_BYTES, Ordering::SeqCst);
-            }
-            if let Some(flag) = IS_SET.get(i) {
-                flag.store(true, Ordering::SeqCst);
+            if !describe_items(h, SET_ITEM_BYTES, true) {
+                return core::ptr::null_mut();
             }
             QUEUES_MADE.fetch_add(1, Ordering::Relaxed);
             queue_to_c(h)
