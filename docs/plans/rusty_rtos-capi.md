@@ -204,7 +204,7 @@ belongs with K8's MPU/nesting work on the M33, not here.
 
 | Risk | Mitigation |
 |---|---|
-| The seam is one file compiled into every cell, so a cell can drift by supplying its six names differently | the names are a documented table in the file's own header, and both cells are run in CI; a third cell's first job is to run the same 21 files |
+| The seam is one file compiled into every cell, so a cell can drift by supplying its six names differently | the names are a documented table in the file's own header, and both cells are run by hand (CI builds neither: they need the sibling repositories and the oracle checkout); a third cell's first job is to run the same 21 files |
 | The generated header and the seam could disagree | they cannot: `derive_symbols.py` produces the table from the seam and `--check` reports drift, and the header gate compiles the result beside the oracle's own declarations |
 | Width assumptions that are invisible on one port | two ports with different `BaseType_t` widths is the mitigation, and it has already caught two (a pointer in an `AtomicU32`, a `u32` priority argument). A third port that is neither 32- nor 64-bit would need a third look |
 | The host port's preemption is Windows-only | `PREEMPTIVE` reports it and the cell warns; the failure mode without it is a starved demo, which reads as somebody else's bug, so it is said out loud |
