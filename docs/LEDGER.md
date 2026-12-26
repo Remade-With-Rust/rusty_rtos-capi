@@ -5,6 +5,46 @@ without a method is not a number. Counters before clocks; an external oracle
 before a self-metric; the method line names the machine, the pinning, the arm
 order and the null-arm floor for anything timed.
 
+## A wrong handle to the queue-set select (2026-12-25)
+
+**Method.** As the entry below: rv32imac, `-O2`, no LTO, QEMU icount
+`minstret`, the same 45 rows and one new. Before is e642cf3, after cf9abb8.
+
+39a8238, below, was wrong. It made `xQueueSelectFromSetFromISR` receive into
+a local one pointer wide, and a receive writes the item size of the queue it is
+given. A handle to an ordinary queue of 8-byte items put the item's upper word
+on the saved return address of a 32-bit target; on rv32 the caller resumed at
+0x41414140. An independent review found it. No row passed a wrong-kind handle,
+so no anchor moved, and seam-gate ran only where a pointer is eight bytes.
+
+**What a queue that is not a set answers now:** NULL, at once, with its item
+still there, from both selects. `queue.c` returns the item as if it were a
+handle. The kernel's select answers NULL only when the item cannot be one.
+
+| commit | defect | cost |
+|---|---|---|
+| c4caf32 | the overwrite, and an item answered as a member | set_select 10638 -> 10750 (+1.1%): 1 a call for the wider local, 13 for the refusal |
+| 9e07aff | the task-side select took the item, and could answer it as a member | set_select 10750 -> 10814 (+0.6%) |
+| 7d41afc | `pvPortMalloc`'s arena was 8-aligned only where a `u64` is; on i686 Linux it was not | none |
+
+No other row and no anchor moved. 39a8238 saved 25 instructions a call; 11 of
+them stand. The new row, `set_wrong_kind`, is 2609: both selects on queues of
+8, 4, 2 and 0 bytes, on a semaphore and on NULL. Before c4caf32 it crashed.
+
+| idea | result |
+|---|---|
+| the wider local alone, no refusal | set_select 10646 (+8), and an ordinary item is still answered as a member |
+| the set test on the C handle, decoded a second time in the task-side select | set_select 10910, against 10814 on the decoded one |
+
+`hosted/seam-gate` passes clippy with warnings denied (17aa3a0: six lints in
+`seam/abi.rs`, none allowed away) and has a CI job on x86_64 and i686 Linux
+(cf9abb8). The job's steps were run by hand in Ubuntu; the workflow has not
+run yet. The rv32 rig is still run by hand only.
+
+**The C still agrees.** `hosted/capi-host`, Windows, default length, cf9abb8,
+one run each: 25 of 25 on one core, 17 of 17 on two, `MessageBufferAMP` 1 of 1.
+Not run: Linux and the QEMU Cortex-M3 cell.
+
 ## Instruction count of the C ABI: sixteen wins in eight areas (2026-12-25)
 
 **Method.** `bench/rv32-ir`: rv32imac, `-O2`, no LTO, QEMU `-icount shift=0`,
@@ -12,7 +52,8 @@ order and the null-arm floor for anything timed.
 written; two runs are identical and no anchor moved in any commit. The rows
 call `seam/abi.rs` through opaque `extern "C"` pointers on the real kernel and
 the shipped RISC-V port, so each includes the kernel's own work. Before is the
-bench commit, 0e475f1; after is the last code commit, f9df5bd, fixes included.
+bench commit, 0e475f1; after is the last code commit, f9df5bd, fixes included
+(set_select: 9e07aff).
 Every commit was measured again, in order, for this entry.
 
 | row | before | after | |
@@ -23,8 +64,8 @@ Every commit was measured again, in order, for this entry.
 | set_read | 10354 | 8026 | -22.5% |
 | queue_word | 9248 | 7504 | -18.9% |
 | queue_overwrite_peek | 4702 | 3902 | -17.0% |
-| set_select | 11878 | 10638 | -10.4% |
 | queue_odd | 9628 | 8721 | -9.4% |
+| set_select | 11878 | 10814 | -9.0% (was -10.4% before the fixes above) |
 | timer_expiry | 4801 | 4369 | -9.0% |
 | libc_string_odd | 1907 | 1744 | -8.5% |
 | notify_odd | 7768 | 7176 | -7.6% |
@@ -53,7 +94,7 @@ The other 17 rows did not move.
 | item copy | 9bafc56 | a fixed-width load, not a `memcpy` call | core_item 6083 -> 4612 |
 | item copy | 0931dc0 | a fixed-width store | core_item 4612 -> 2964 |
 | item copy | 6042536 | the item size is a plain load | queue_isr 6864 -> 6768 |
-| queue sets | 39a8238 | select in an ISR is a receive in an ISR | set_select 11094 -> 10894 |
+| queue sets | 39a8238 | select in an ISR is a receive in an ISR (unsafe as it stood: see above) | set_select 11094 -> 10894, of which 88 stand |
 | queue sets | 376ff33 | "a set" is an item size, not a second table | set_read 8362 -> 8210 |
 | notify | 6e1d17b | read and replace in one critical section | notify_odd 7768 -> 7280 |
 | notify | 556687a | the same in an ISR | notify_isr 4408 -> 4240 |

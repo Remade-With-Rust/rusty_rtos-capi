@@ -18,7 +18,7 @@ same commit.
 | not a crate | `seam/abi.rs`: 46 blocks, 31 `unsafe fn`, 1 `unsafe impl Sync` | the C's pointers read and written; two `transmute`s of a stored address back to the C function it came from; `pvPortMalloc`'s arena | each block's `SAFETY:` comment: what the C promised, NULL checked first, and the arena only under the cell's critical section | counted 2026-12-25, not audited |
 | not a crate | `seam/board.rs`: 2 blocks, 2 `unsafe fn`; `seam/demos.rs`: 63 blocks | the board functions the demos call; calls into the C demos | the demos' own headers | counted 2026-12-25, not audited |
 | cells | `firmware/mps2-an385-qemu-capi`: 21 blocks, 1 `unsafe fn`, 1 `unsafe impl`; `hosted/capi-host`: 5 blocks, 1 `unsafe impl` | the kernel cell, the task stacks | the port's critical section is held | counted 2026-12-25, not audited |
-| tests and benches | `hosted/seam-gate`: 14 blocks, 1 `unsafe fn`, 1 `unsafe impl`; `bench/rv32-ir`: 11 blocks, 2 `unsafe fn`, 1 `unsafe impl` | calling the seam as C does | not shipped | counted 2026-12-25, not audited |
+| tests and benches | `hosted/seam-gate`: 15 blocks, 1 `unsafe fn`, 1 `unsafe impl`; `bench/rv32-ir`: 11 blocks, 2 `unsafe fn`, 1 `unsafe impl` | calling the seam as C does | not shipped | counted 2026-12-25, not audited |
 
 `cargo geiger --all-features` is the measurement for the crates, and a count of
 `unsafe {` for the rest; the count in this table may
