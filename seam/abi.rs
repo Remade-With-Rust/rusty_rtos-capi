@@ -861,6 +861,10 @@ pub unsafe extern "C" fn xQueuePeek(
 /// 32-bit target: one pointer plus one `size_t`.
 type DemoHeap = rusty_rtos_heap_core::heap4::Heap4<8192, 8, 8>;
 
+/// Aligned here because the arena is bytes: `Heap4` aligns offsets within it,
+/// and a `u64` elsewhere in the struct aligned the whole only where a `u64`
+/// is itself aligned to eight, which on 32-bit x86 Linux it is not.
+#[repr(align(8))]
 struct HeapCell(core::cell::UnsafeCell<DemoHeap>);
 // SAFETY: every access goes through `with_heap`, which masks interrupts.
 unsafe impl Sync for HeapCell {}
