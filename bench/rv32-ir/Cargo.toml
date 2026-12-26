@@ -34,3 +34,8 @@ panic = "abort"
 debug = "line-tables-only"
 
 [workspace]
+
+# The kernel, the heap and the port ask crates.io for the core crate and this takes it
+# by path: two copies are two sets of handle types. One copy, the one beside us.
+[patch.crates-io]
+rusty_rtos_core = { path = "../../../rusty_rtos_core/crates/rusty_rtos_core" }
