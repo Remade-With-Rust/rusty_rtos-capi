@@ -5,6 +5,157 @@ without a method is not a number. Counters before clocks; an external oracle
 before a self-metric; the method line names the machine, the pinning, the arm
 order and the null-arm floor for anything timed.
 
+## A wrong handle to the queue-set select (2026-12-25)
+
+**Method.** As the entry below: rv32imac, `-O2`, no LTO, QEMU icount
+`minstret`, the same 45 rows and one new. Before is e642cf3, after cf9abb8.
+
+39a8238, below, was wrong. It made `xQueueSelectFromSetFromISR` receive into
+a local one pointer wide, and a receive writes the item size of the queue it is
+given. A handle to an ordinary queue of 8-byte items put the item's upper word
+on the saved return address of a 32-bit target; on rv32 the caller resumed at
+0x41414140. An independent review found it. No row passed a wrong-kind handle,
+so no anchor moved, and seam-gate ran only where a pointer is eight bytes.
+
+**What a queue that is not a set answers now:** NULL, at once, with its item
+still there, from both selects. `queue.c` returns the item as if it were a
+handle. The kernel's select answers NULL only when the item cannot be one.
+
+| commit | defect | cost |
+|---|---|---|
+| c4caf32 | the overwrite, and an item answered as a member | set_select 10638 -> 10750 (+1.1%): 1 a call for the wider local, 13 for the refusal |
+| 9e07aff | the task-side select took the item, and could answer it as a member | set_select 10750 -> 10814 (+0.6%) |
+| 7d41afc | `pvPortMalloc`'s arena was 8-aligned only where a `u64` is; on i686 Linux it was not | none |
+
+No other row and no anchor moved. 39a8238 saved 25 instructions a call; 11 of
+them stand. The new row, `set_wrong_kind`, is 2609: both selects on queues of
+8, 4, 2 and 0 bytes, on a semaphore and on NULL. Before c4caf32 it crashed.
+
+| idea | result |
+|---|---|
+| the wider local alone, no refusal | set_select 10646 (+8), and an ordinary item is still answered as a member |
+| the set test on the C handle, decoded a second time in the task-side select | set_select 10910, against 10814 on the decoded one |
+
+`hosted/seam-gate` passes clippy with warnings denied (17aa3a0: six lints in
+`seam/abi.rs`, none allowed away) and has a CI job on x86_64 and i686 Linux
+(cf9abb8). The job's steps were run by hand in Ubuntu; the workflow has not
+run yet. The rv32 rig is still run by hand only.
+
+**The C still agrees.** `hosted/capi-host`, Windows, default length, cf9abb8,
+one run each: 25 of 25 on one core, 17 of 17 on two, `MessageBufferAMP` 1 of 1.
+Not run: Linux and the QEMU Cortex-M3 cell.
+
+## Instruction count of the C ABI: sixteen wins in eight areas (2026-12-25)
+
+**Method.** `bench/rv32-ir`: rv32imac, `-O2`, no LTO, QEMU `-icount shift=0`,
+`minstret`. 45 rows, each with an anchor over every answer and every byte
+written; two runs are identical and no anchor moved in any commit. The rows
+call `seam/abi.rs` through opaque `extern "C"` pointers on the real kernel and
+the shipped RISC-V port, so each includes the kernel's own work. Before is the
+bench commit, 0e475f1; after is the last code commit, f9df5bd, fixes included
+(set_select: 9e07aff).
+Every commit was measured again, in order, for this entry.
+
+| row | before | after | |
+|---|---:|---:|---:|
+| core_item | 6083 | 2964 | -51.3% |
+| core_item_odd | 6915 | 4800 | -30.6% |
+| queue_isr | 9248 | 6768 | -26.8% |
+| set_read | 10354 | 8026 | -22.5% |
+| queue_word | 9248 | 7504 | -18.9% |
+| queue_overwrite_peek | 4702 | 3902 | -17.0% |
+| queue_odd | 9628 | 8721 | -9.4% |
+| set_select | 11878 | 10814 | -9.0% (was -10.4% before the fixes above) |
+| timer_expiry | 4801 | 4369 | -9.0% |
+| libc_string_odd | 1907 | 1744 | -8.5% |
+| notify_odd | 7768 | 7176 | -7.6% |
+| task_create_odd | 7556 | 7038 | -6.9% |
+| timer_create_odd | 6772 | 6340 | -6.4% |
+| task_create | 6529 | 6132 | -6.1% |
+| libc_string | 909 | 858 | -5.6% |
+| timer_create | 5281 | 5033 | -4.7% |
+| notify_isr | 4408 | 4216 | -4.4% |
+| stream | 12559 | 12175 | -3.1% |
+| notify | 4737 | 4601 | -2.9% |
+| libc_sprintf | 2551 | 2481 | -2.7% |
+| message | 12438 | 12150 | -2.3% |
+| semaphore | 7529 | 7393 | -1.8% |
+| notify_block | 4718 | 4667 | -1.1% |
+| timer_command_isr | 7650 | 7582 | -0.9% |
+| event_group | 10097 | 10021 | -0.8% |
+| queue_block | 8975 | 8921 | -0.6% |
+| queue_create | 2316 | 2324 | **+0.3%** (a fix) |
+| stream_isr_long | 6420 | 6460 | **+0.6%** (a fix) |
+
+The other 17 rows did not move.
+
+| area | commit | what | its row |
+|---|---|---|---|
+| item copy | 9bafc56 | a fixed-width load, not a `memcpy` call | core_item 6083 -> 4612 |
+| item copy | 0931dc0 | a fixed-width store | core_item 4612 -> 2964 |
+| item copy | 6042536 | the item size is a plain load | queue_isr 6864 -> 6768 |
+| queue sets | 39a8238 | select in an ISR is a receive in an ISR (unsafe as it stood: see above) | set_select 11094 -> 10894, of which 88 stand |
+| queue sets | 376ff33 | "a set" is an item size, not a second table | set_read 8362 -> 8210 |
+| notify | 6e1d17b | read and replace in one critical section | notify_odd 7768 -> 7280 |
+| notify | 556687a | the same in an ISR | notify_isr 4408 -> 4240 |
+| notify | ae148f1 | the start tick inside the first attempt | notify 4705 -> 4625 |
+| blocking calls | 6c5d86e | the spin report out of line | queue_word 7616 -> 7504 |
+| stream buffers | 7fba6aa | the wait is one cold call | stream 12431 -> 12175 |
+| stream buffers | d9580e4 | the trigger-test accounting out of line | stream 12175 -> 12143 |
+| C strings | 5769f78 | a name is scanned for its NUL once | task_create 6529 -> 6140 |
+| C strings | c79997f | counts that index an object do not saturate | libc_string 909 -> 858 |
+| timers | 475264f | no fences on the daemon's own ring | timer_expiry 4801 -> 4369 |
+| timers | 737f314 | one borrow for the four ISR commands | timer_command_isr 7650 -> 7582 |
+| tasks | 23f2822 | no fences on the C entry's stores | task_create 6140 -> 6124 |
+
+Sixteen commits. Item copy and notify have three wins, queue sets, stream
+buffers, C strings and timers two, blocking calls and tasks one.
+
+**Correction.** 475264f's body credits it with timer_create 5094 -> 5045 and
+timer_create_odd 6439 -> 6355. Measured again, it is 5033 -> 5025 and
+6340 -> 6330; the rest (5094 -> 5033, 6439 -> 6340) is c79997f's, which said
+no other row had moved.
+
+**Refuted, with what they cost.**
+
+| idea | result |
+|---|---|
+| the set flag as bit 8 of the size word | queue_word +48, set_read +40, set_select +24 |
+| the kernel's own ISR select | set_select -456, queue_isr +160: a second caller stops the kernel's receive being inlined |
+| one match over both notify arms' kernel answer | notify +96 |
+| the cold wait for the other ten blocking calls, ticks tested inside | notify -72, set_select -72; queue_block +96, notify_block +159 |
+| the same, ticks tested in the caller | notify -56; queue_block +108, notify_block +120, set_read +80 |
+| `name_from` by way of `text_from` and an empty default | core_name +140, core_name_odd +168 |
+| a timer's name with the terminator split off | timer_create +32, timer_create_odd +16; as two loops +72, +47 |
+| one borrow for the task-side timer commands | timer_command +48 |
+| a NULL test before the handle is decoded, task-side stream calls | stream +96, message +72 (after it: +32, +24) |
+
+**A fence is not free to remove because one hart cannot tell.** Three stores
+could have lost theirs and keep them. ITEM_SIZES (queue_create would go 2324
+-> 2308), IS_TRIGGER_BUFFER (no row) and a timer's callback (timer_create
+5033 -> 5025, taken in 475264f, given back in bad2f8b) are all written after
+the kernel's critical section has been left and before the C stores the handle.
+The store's trailing fence is all that puts them in that order for a second
+hart. A task's C entry is written inside the section, so its fences were spare.
+
+**Fixed on the way**, each with a test that failed first unless it says
+otherwise. `hosted/seam-gate` is new: the seam called as C calls it, with no C
+toolchain. Nothing in the workspace compiles `seam/abi.rs`.
+
+| commit | defect | cost |
+|---|---|---|
+| 7c7a2c8 | a reused queue slot kept its last occupant's item size and set flag | queue_create +40 |
+| bad2f8b | the timer callback's order, above (no test can show it here) | timer_create +8 |
+| 23bf9f5 | `xTaskCreate` wrote the handle after the new task could have run | task_create +8 |
+| 37f93ee | `vTaskDelay(0)` did not yield | none |
+| 1b4b461 | a NULL stream-buffer pointer became a slice | stream +32, message +24, stream_isr_long +40 |
+| f9df5bd | a C task that returned spun in silence | none |
+
+**The C still agrees.** `hosted/capi-host`, Windows, default length, f9df5bd:
+25 of 25 demo files on one core (2 runs of 2), 17 of 17 on two cores (2 of 2),
+`MessageBufferAMP` 1 of 1. Not run for this entry: Linux, the QEMU Cortex-M3
+cell, and the 30,000-tick runs.
+
 ## Two cores, and the cells back on today's kernel (2026-10-04)
 
 **Method.** `hosted/capi-host`, `KAIROS_CAPI_TICKS=30000` (three checker

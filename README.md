@@ -29,8 +29,12 @@ talking to FreeRTOS.
 widths, the handle codec, the symbol table and the generated header. The seam
 that defines the 87 symbols is not yet a library crate, so **adding this crate
 to a `Cargo.toml` does not yet give you a linkable ABI**; it is consumed today
-by the two cells in this repo. Also absent: static allocation, co-routines, and
-`IntQueue.c`, which needs a board header a demo *project* supplies.
+by the two cells in this repo. Two limits stop ordinary programs: a queue item
+wider than **eight bytes** is refused (`xQueueCreate` answers NULL), and
+`vTaskStartScheduler` is not among the symbols, so a C `main()` that starts the
+scheduler does not link -- each cell starts it from Rust. Also absent: static
+allocation, co-routines, and `IntQueue.c`, which needs a board header a demo
+*project* supplies.
 
 - This package's plan: [docs/plans/rusty_rtos-capi.md](https://github.com/Remade-With-Rust/rusty_rtos-capi/blob/main/docs/plans/rusty_rtos-capi.md)
 - Every number: [docs/LEDGER.md](https://github.com/Remade-With-Rust/rusty_rtos-capi/blob/main/docs/LEDGER.md)

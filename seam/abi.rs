@@ -95,16 +95,22 @@ type TaskFunction_t = unsafe extern "C" fn(*mut c_void);
 /// process died with an access violation before a single line of C ran.
 /// Nothing in the type system objected, because on the cell it was written
 /// for the two widths were the same.
+///
+/// The stores are `Relaxed` because `xTaskCreate` makes both inside the
+/// cell's critical section. The only reader that acts on them is the task's
+/// own trampoline, and whoever dispatches the task has taken that section
+/// since, on this core or another.
 struct CEntry {
     func: AtomicUsize,
     param: AtomicUsize,
 }
 
-const NO_ENTRY: CEntry = CEntry {
-    func: AtomicUsize::new(0),
-    param: AtomicUsize::new(0),
-};
-static C_ENTRIES: [CEntry; TASKS] = [NO_ENTRY; TASKS];
+static C_ENTRIES: [CEntry; TASKS] = [const {
+    CEntry {
+        func: AtomicUsize::new(0),
+        param: AtomicUsize::new(0),
+    }
+}; TASKS];
 
 /// What each armed task slot holds, for the fault handler: a task that
 /// faulted before its entry point was recorded, or one whose saved stack
@@ -116,14 +122,14 @@ pub(crate) fn report_slots() {
         TASKS_MADE.load(Ordering::Relaxed),
         TASKS_ENTERED.load(Ordering::Relaxed)
     );
-    for i in 0..TASKS {
+    for (i, entry) in C_ENTRIES.iter().enumerate() {
         // `where_it_runs` is the cell's: a saved stack pointer on the
         // chip, a thread handle on a host. Zero means "armed with
         // nowhere to run", which is the state that caused a fault to
         // `pc = 0` a long way from the call that made it.
         let sp = crate::where_it_runs(i);
-        let func = C_ENTRIES[i].func.load(Ordering::Relaxed);
-        let param = C_ENTRIES[i].param.load(Ordering::Relaxed);
+        let func = entry.func.load(Ordering::Relaxed);
+        let param = entry.param.load(Ordering::Relaxed);
         if sp == 0 && func == 0 {
             continue;
         }
@@ -189,8 +195,8 @@ pub fn state_line(n: u32) {
 pub(crate) fn report_tasks() {
     use rusty_rtos_kernel_core::kernel::TaskState;
     crate::note!("CAPI task states at the failure:");
-    for i in 0..TASKS {
-        let func = C_ENTRIES[i].func.load(Ordering::Relaxed);
+    for (i, entry) in C_ENTRIES.iter().enumerate() {
+        let func = entry.func.load(Ordering::Relaxed);
         if func == 0 && crate::where_it_runs(i) == 0 {
             continue;
         }
@@ -236,15 +242,21 @@ extern "C" fn c_task_trampoline(index: usize) -> ! {
         let f: TaskFunction_t = unsafe { core::mem::transmute(func) };
         unsafe { f(param as *mut c_void) };
     }
-    // A FreeRTOS task that returns is a bug; the C kernel deletes it. There
-    // is nothing to return to, so park rather than fall off the end.
-    loop {
-        core::hint::spin_loop();
-    }
+    // A task that returns is a bug in the C, and there is nothing to return
+    // to. The Cortex-M port's `prvTaskExitError` fails a `configASSERT` and
+    // stops; a silent spin here starved every lower priority instead.
+    crate::note!("CAPI TASK RETURNED -- slot {} func={:#010x}", index, func);
+    report_tasks();
+    crate::die();
 }
 
 /// Per-queue item size, because a Kairos queue carries a `u64` and a
 /// FreeRTOS queue copies `uxItemSize` bytes. See [`x_queue_generic_create`].
+///
+/// Read `Relaxed`. The size is written once, before the creating call gives
+/// the C the handle, so whatever let another task have the handle also lets
+/// it have the size -- `queue.c`'s own `uxItemSize` is a plain field on the
+/// same argument. A `SeqCst` load was two fences on every send and receive.
 #[allow(clippy::declare_interior_mutable_const)]
 const NO_SIZE: AtomicU32 = AtomicU32::new(0);
 static ITEM_SIZES: [AtomicU32; crate::QUEUES] = [NO_SIZE; crate::QUEUES];
@@ -261,25 +273,47 @@ static ITEM_SIZES: [AtomicU32; crate::QUEUES] = [NO_SIZE; crate::QUEUES];
 ///
 /// `QueueSet.c` peeks the set -- `xQueuePeek( xQueueSet, &xReceivedHandle,
 /// 0 )` -- and compares the answer against the member handle it was given.
-#[allow(clippy::declare_interior_mutable_const)]
-const NOT_SET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static IS_SET: [core::sync::atomic::AtomicBool; crate::QUEUES] = [NOT_SET; crate::QUEUES];
+///
+/// So the item SIZE says it: a set is recorded as one more than the widest
+/// item, a size no queue can have. A copy has to bound the size anyway, and
+/// "wider than any item" is that same test -- where a flag in a second table
+/// was a second bounds check and a second load on every receive.
+const SET_ITEMS: u32 = MAX_ITEM_BYTES as u32 + 1;
 
 /// The bytes a set's item occupies on the C side: one `QueueHandle_t`.
 const SET_ITEM_BYTES: u32 =
     rusty_rtos_capi_core::codec::set_item_bytes(core::mem::size_of::<*mut c_void>()) as u32;
 
-/// Translate one item read out of `queue` into what the C expects to see.
+/// Record what a NEW queue's items are, for every kind of queue there is:
+/// their size, or [`SET_ITEMS`].
 ///
-/// For an ordinary queue that is the value itself. For a SET it is a
-/// handle, and handles cross this seam as `to_raw() + 1` so that a valid
-/// one is never NULL -- while a NULL one stays NULL rather than being
-/// manufactured into `1`, which is the same rule `task_to_c` needed.
-fn item_for_c(queue: QueueHandle, value: u64) -> u64 {
-    match IS_SET.get(queue.index() as usize) {
-        Some(f) if f.load(Ordering::Relaxed) => rusty_rtos_capi_core::codec::set_item_to_c(value),
-        _ => value,
-    }
+/// Kernel slots are reused, so a creation that does not say what it made
+/// leaves its slot described as whatever was deleted from it: an ordinary
+/// queue in a dead set's slot had every item answered plus one, and a
+/// semaphore in a dead queue's slot wrote eight bytes over the caller's
+/// buffer. A semaphore's item size is zero, as `queue.c`'s is.
+///
+/// `false` when the handle names no slot the seam knows.
+fn describe_items(queue: QueueHandle, items: u32) -> bool {
+    let Some(size) = ITEM_SIZES.get(queue.index() as usize) else {
+        return false;
+    };
+    size.store(items, Ordering::SeqCst);
+    true
+}
+
+/// Is this queue a SET?
+///
+/// Selecting from anything else answers NULL and takes nothing. An ordinary
+/// queue's item is the program's data, and returned as a member it is a
+/// pointer the C will use: `queue.c` returns it, having no way to tell.
+///
+/// The generation is not looked at here. A stale handle is refused by the
+/// kernel call that follows.
+fn is_a_set(queue: QueueHandle) -> bool {
+    ITEM_SIZES
+        .get(queue.index() as usize)
+        .is_some_and(|size| size.load(Ordering::Relaxed) == SET_ITEMS)
 }
 
 /// The widest item this seam can carry, and why.
@@ -437,7 +471,7 @@ pub unsafe extern "C" fn xTaskCreate(
     // A stack this cell cannot give is a refusal, not a smaller stack. The
     // C asked for a depth; silently supplying less is how a task overflows
     // into its neighbour three hours later.
-    if uxStackDepth as usize > STACK_WORDS {
+    if uxStackDepth > STACK_WORDS {
         return PD_FAIL;
     }
 
@@ -465,14 +499,19 @@ pub unsafe extern "C" fn xTaskCreate(
         };
         let index = handle.index() as usize;
 
-        let Some(entry) = C_ENTRIES.get(index) else {
-            return None;
-        };
-        entry.func.store(pxTaskCode as usize, Ordering::SeqCst);
-        entry.param.store(pvParameters as usize, Ordering::SeqCst);
+        let entry = C_ENTRIES.get(index)?;
+        entry.func.store(pxTaskCode as usize, Ordering::Relaxed);
+        entry.param.store(pvParameters as usize, Ordering::Relaxed);
 
         if !arm_task(handle, c_task_trampoline) {
             return None;
+        }
+        // Before the section ends, because a task that outranks this one
+        // runs there and may look at its own handle: `tasks.c` writes it
+        // before the task joins the ready list.
+        if !pxCreatedTask.is_null() {
+            // SAFETY: the C side gave us somewhere to write the handle.
+            unsafe { *pxCreatedTask = task_to_c(handle) };
         }
         Some(handle)
     });
@@ -489,10 +528,6 @@ pub unsafe extern "C" fn xTaskCreate(
         );
     }
 
-    if !pxCreatedTask.is_null() {
-        // SAFETY: the C side gave us somewhere to write the handle.
-        unsafe { *pxCreatedTask = (handle.to_raw() as usize + 1) as *mut c_void };
-    }
     TASKS_MADE.fetch_add(1, Ordering::Relaxed);
     PD_PASS
 }
@@ -506,9 +541,8 @@ pub unsafe extern "C" fn xTaskCreate(
 /// which is exactly what the C expects and what a stackless task cannot do.
 #[no_mangle]
 pub extern "C" fn vTaskDelay(xTicksToDelay: TickType_t) {
-    if xTicksToDelay == 0 {
-        return;
-    }
+    // Zero is not "return at once": "a delay time of zero just forces a
+    // reschedule", and the kernel's `delay` does the same.
     DELAYS.fetch_add(1, Ordering::Relaxed);
     let _ = with_kernel(|k| k.delay(u64::from(xTicksToDelay)));
     crate::yield_now();
@@ -538,15 +572,14 @@ pub extern "C" fn xQueueGenericCreate(
         );
         return core::ptr::null_mut();
     };
-    let Some(size) = ITEM_SIZES.get(handle.index() as usize) else {
-        return core::ptr::null_mut();
-    };
     // `ITEM_SIZES` is `u32` because `MAX_ITEM_BYTES` is eight and
     // `xQueueGenericCreate` has already refused anything wider. The cast
     // cannot lose a byte, and `UBaseType_t` is not the same width on every
     // port -- that is the whole reason it is spelled as a cast here rather
     // than assumed to fit.
-    size.store(uxItemSize as u32, Ordering::SeqCst);
+    if !describe_items(handle, uxItemSize as u32) {
+        return core::ptr::null_mut();
+    }
     QUEUES_MADE.fetch_add(1, Ordering::Relaxed);
     queue_to_c(handle)
 }
@@ -570,7 +603,7 @@ pub unsafe extern "C" fn xQueueGenericSend(
     };
     // SAFETY: the C side promised `uxItemSize` readable bytes, and
     // `xQueueGenericCreate` refused anything wider than eight.
-    let value = unsafe { read_item(pvItemToQueue, size.load(Ordering::SeqCst)) };
+    let value = unsafe { read_item(pvItemToQueue, size.load(Ordering::Relaxed)) };
 
     // `xQueueSend`, `xQueueSendToFront` and `xQueueOverwrite` are all
     // macros over this one function, separated only by `xCopyPosition`, so
@@ -641,9 +674,8 @@ pub unsafe extern "C" fn xQueueReceive(
     loop {
         match with_kernel(|k| k.queue_receive(queue, ticks)) {
             Some(Ok(Wait::Ready(value))) => {
-                let value = item_for_c(queue, value);
                 // SAFETY: the C side promised `uxItemSize` writable bytes.
-                unsafe { write_item(pvBuffer, value, size.load(Ordering::SeqCst)) };
+                unsafe { write_item(pvBuffer, value, size.load(Ordering::Relaxed)) };
                 RECVS_OK.fetch_add(1, Ordering::Relaxed);
                 return PD_PASS;
             }
@@ -708,7 +740,7 @@ pub extern "C" fn xQueueCreateCountingSemaphore(
 ) -> *mut c_void {
     match with_kernel(|k| k.semaphore_create_counting(uxMaxCount as usize, uxInitialCount as usize))
     {
-        Some(Ok(h)) => queue_to_c(h),
+        Some(Ok(h)) if describe_items(h, 0) => queue_to_c(h),
         _ => core::ptr::null_mut(),
     }
 }
@@ -725,7 +757,7 @@ pub extern "C" fn xQueueCreateMutex(ucQueueType: u8) -> *mut c_void {
         with_kernel(|k| k.mutex_create())
     };
     match made {
-        Some(Ok(h)) => queue_to_c(h),
+        Some(Ok(h)) if describe_items(h, 0) => queue_to_c(h),
         _ => core::ptr::null_mut(),
     }
 }
@@ -807,9 +839,8 @@ pub unsafe extern "C" fn xQueuePeek(
     loop {
         match with_kernel(|k| k.queue_peek(queue, ticks)) {
             Some(Ok(Wait::Ready(value))) => {
-                let value = item_for_c(queue, value);
                 // SAFETY: the C promised `uxItemSize` writable bytes.
-                unsafe { write_item(pvBuffer, value, size.load(Ordering::SeqCst)) };
+                unsafe { write_item(pvBuffer, value, size.load(Ordering::Relaxed)) };
                 return PD_PASS;
             }
             Some(Ok(Wait::Blocked)) => {
@@ -830,6 +861,10 @@ pub unsafe extern "C" fn xQueuePeek(
 /// 32-bit target: one pointer plus one `size_t`.
 type DemoHeap = rusty_rtos_heap_core::heap4::Heap4<8192, 8, 8>;
 
+/// Aligned here because the arena is bytes: `Heap4` aligns offsets within it,
+/// and a `u64` elsewhere in the struct aligned the whole only where a `u64`
+/// is itself aligned to eight, which on 32-bit x86 Linux it is not.
+#[repr(align(8))]
 struct HeapCell(core::cell::UnsafeCell<DemoHeap>);
 // SAFETY: every access goes through `with_heap`, which masks interrupts.
 unsafe impl Sync for HeapCell {}
@@ -950,13 +985,36 @@ use rusty_rtos_capi_core::retry::SPIN_LIMIT;
 fn spin_guard(spins: &mut u32, what: &str) {
     *spins += 1;
     if *spins == SPIN_LIMIT {
-        crate::note!(
-            "CAPI SPIN -- {} retried {} times without progress: the retry loop is              spinning, not blocking.",
-            what,
-            SPIN_LIMIT
-        );
-        crate::die();
+        spinning(what);
     }
+}
+
+/// [`spin_guard`] and the yield in one cold call, answering the new count.
+///
+/// For the stream buffers, whose calls hold so much across the kernel call
+/// that an in-line wait cost every one that did not wait. It is NOT used by
+/// the queue and notification calls: measured there it took 1 to 16
+/// instructions off a call that did not wait and put 16 to 26 on one that
+/// did.
+#[cold]
+#[inline(never)]
+fn wait_again(mut spins: u32, what: &str) -> u32 {
+    spin_guard(&mut spins, what);
+    crate::yield_now();
+    spins
+}
+
+/// The report, out of line: the message's own set-up was hoisted into every
+/// blocking call's loop, for a line that prints once, on the way out.
+#[cold]
+#[inline(never)]
+fn spinning(what: &str) -> ! {
+    crate::note!(
+        "CAPI SPIN -- {} retried {} times without progress: the retry loop is              spinning, not blocking.",
+        what,
+        SPIN_LIMIT
+    );
+    crate::die();
 }
 
 /// `configASSERT` failing is the most valuable thing this cell can report:
@@ -1042,31 +1100,48 @@ fn queue_to_c(handle: QueueHandle) -> *mut c_void {
 /// Read up to eight bytes of a C item into the `u64` a Kairos queue holds.
 ///
 /// # Safety
-/// `src` must point at `bytes` readable bytes, and `bytes` must be <= 8.
-unsafe fn read_item(src: *const c_void, bytes: u32) -> u64 {
-    let n = (bytes as usize).min(8);
+/// `src` is NULL or points at the readable bytes `items` describes: a size,
+/// or [`SET_ITEMS`] for one handle.
+unsafe fn read_item(src: *const c_void, items: u32) -> u64 {
+    let n = if items > MAX_ITEM_BYTES as u32 {
+        SET_ITEM_BYTES
+    } else {
+        items
+    };
     if src.is_null() || n == 0 {
         return 0;
     }
-    // SAFETY: the caller promised `bytes` readable bytes, and `n` is that
-    // capped at the slot width. The DECISION -- little-endian, zero
-    // extended, never wider than the slot -- belongs to `codec` and is
-    // tested there; this line is only the pointer.
-    let bytes = unsafe { core::slice::from_raw_parts(src.cast::<u8>(), n) };
+    // SAFETY: the caller promised these bytes, and `n` is never above the
+    // slot width. The DECISION -- little-endian, zero extended, never wider
+    // than the slot -- belongs to `codec` and is tested there; this line is
+    // only the pointer.
+    let bytes = unsafe { core::slice::from_raw_parts(src.cast::<u8>(), n as usize) };
     rusty_rtos_capi_core::codec::item_from_bytes(bytes)
 }
 
-/// The inverse.
+/// The inverse, with the one translation an item can need.
+///
+/// For an ordinary queue the bytes are the value itself. For a SET it is a
+/// handle, and handles cross this seam as `to_raw() + 1` so that a valid
+/// one is never NULL -- while a NULL one stays NULL rather than being
+/// manufactured into `1`, which is the same rule `task_to_c` needed.
 ///
 /// # Safety
-/// `dst` must point at `bytes` writable bytes, and `bytes` must be <= 8.
-unsafe fn write_item(dst: *mut c_void, value: u64, bytes: u32) {
-    let n = (bytes as usize).min(8);
+/// `dst` is NULL or points at the writable bytes `items` describes.
+unsafe fn write_item(dst: *mut c_void, value: u64, items: u32) {
+    let (value, n) = if items > MAX_ITEM_BYTES as u32 {
+        (
+            rusty_rtos_capi_core::codec::set_item_to_c(value),
+            SET_ITEM_BYTES,
+        )
+    } else {
+        (value, items)
+    };
     if dst.is_null() || n == 0 {
         return;
     }
     // SAFETY: as `read_item`, in the other direction.
-    let out = unsafe { core::slice::from_raw_parts_mut(dst.cast::<u8>(), n) };
+    let out = unsafe { core::slice::from_raw_parts_mut(dst.cast::<u8>(), n as usize) };
     rusty_rtos_capi_core::codec::item_to_bytes(value, out);
 }
 
@@ -1096,7 +1171,9 @@ unsafe fn c_str<'a>(name: *const core::ffi::c_char, limit: usize) -> &'a str {
     }
     // SAFETY: `len` bytes are readable, by the loop above.
     let bytes = unsafe { core::slice::from_raw_parts(name.cast::<u8>(), len) };
-    rusty_rtos_capi_core::cstr::name_from(bytes, limit)
+    // `text_from`, not `name_from`: the loop above has already found the NUL
+    // and the ceiling, and `name_from` would look for both again.
+    rusty_rtos_capi_core::cstr::text_from(bytes)
 }
 
 // ============================================================ the tasks ==
@@ -1292,27 +1369,34 @@ pub unsafe extern "C" fn xTaskGenericNotify(
     };
     // `xTaskNotifyAndQuery` is this function with the out-parameter, and
     // it must answer the value the notification is about to REPLACE --
-    // `TaskNotify.c:373` asserts on it. Read it BEFORE notifying.
-    if !pulPreviousNotificationValue.is_null() {
-        let previous = with_kernel(|k| k.notify_value(Some(task), uxIndexToNotify as usize));
-        // SAFETY: the C gave us somewhere to write it.
-        unsafe {
-            *pulPreviousNotificationValue = match previous {
-                Some(Ok(v)) => v,
-                _ => 0,
-            }
+    // `TaskNotify.c:373` asserts on it. The kernel reads it and notifies in
+    // ONE critical section, as the C does: read in a section of its own, it
+    // could be a value that another task had replaced in between.
+    let index = uxIndexToNotify as usize;
+    let notified = if pulPreviousNotificationValue.is_null() {
+        matches!(
+            with_kernel(|k| k.notify(task, index, ulValue, action)),
+            Some(Ok(true))
+        )
+    } else {
+        let (ok, previous) = match with_kernel(|k| k.notify_and_query(task, index, ulValue, action))
+        {
+            Some(Ok(answer)) => answer,
+            _ => (false, 0),
         };
-    }
+        // SAFETY: the C gave us somewhere to write it.
+        unsafe { *pulPreviousNotificationValue = previous };
+        ok
+    };
     // The kernel's `bool` is the ANSWER, not a formality: with
     // `eSetValueWithoutOverwrite` a notification that is already pending
     // makes this fail, and `TaskNotify.c:204` asserts exactly that.
     // Discarding it returned pdPASS for a notification that never landed.
-    match with_kernel(|k| k.notify(task, uxIndexToNotify as usize, ulValue, action)) {
-        Some(Ok(true)) => {
-            crate::yield_now();
-            PD_PASS
-        }
-        _ => PD_FAIL,
+    if notified {
+        crate::yield_now();
+        PD_PASS
+    } else {
+        PD_FAIL
     }
 }
 
@@ -1330,12 +1414,12 @@ pub unsafe extern "C" fn xTaskGenericNotifyWait(
     let mut spins = 0u32;
     NOTIFY_WAITS.fetch_add(1, Ordering::Relaxed);
     NOTIFY_LAST_TICKS.store(xTicksToWait, Ordering::Relaxed);
-    NOTIFY_LAST_AT.store(
-        with_kernel(|k| k.tick_count()).unwrap_or(0) as u32,
-        Ordering::Relaxed,
-    );
     loop {
         match with_kernel(|k| {
+            // The first attempt's own critical section, not one before it.
+            if spins == 0 {
+                NOTIFY_LAST_AT.store(k.tick_count() as u32, Ordering::Relaxed);
+            }
             k.notify_wait(index, ulBitsToClearOnEntry, ulBitsToClearOnExit, ticks)
         }) {
             Some(Ok(Wait::Ready((got, value)))) => {
@@ -1425,18 +1509,22 @@ pub unsafe extern "C" fn xTaskGenericNotifyFromISR(
     let (Some(task), Some(action)) = (task_from_c(xTaskToNotify), notify_action(eAction)) else {
         return PD_FAIL;
     };
-    if !pulPreviousNotificationValue.is_null() {
-        let previous = with_kernel(|k| k.notify_value(Some(task), uxIndexToNotify as usize));
-        // SAFETY: the C gave us somewhere to write it.
-        unsafe {
-            *pulPreviousNotificationValue = match previous {
-                Some(Ok(v)) => v,
-                _ => 0,
-            }
+    let index = uxIndexToNotify as usize;
+    let notified = if pulPreviousNotificationValue.is_null() {
+        with_kernel(|k| k.notify_from_isr(task, index, ulValue, action))
+    } else {
+        // One critical section for both, as [`xTaskGenericNotify`].
+        let queried = with_kernel(|k| k.notify_and_query_from_isr(task, index, ulValue, action));
+        let (previous, outcome) = match queried {
+            Some(Ok((ok, v, woken))) => (v, Some(Ok((ok, woken)))),
+            _ => (0, None),
         };
-    }
+        // SAFETY: the C gave us somewhere to write it.
+        unsafe { *pulPreviousNotificationValue = previous };
+        outcome
+    };
     NOTIFY_ISR_CALLS.fetch_add(1, Ordering::Relaxed);
-    match with_kernel(|k| k.notify_from_isr(task, uxIndexToNotify as usize, ulValue, action)) {
+    match notified {
         Some(Ok((delivered, woken))) => {
             if delivered {
                 NOTIFY_ISR_DELIVERED.fetch_add(1, Ordering::Relaxed);
@@ -1526,7 +1614,7 @@ pub unsafe extern "C" fn xQueueGenericSendFromISR(
         return ERR_QUEUE_FULL;
     };
     // SAFETY: the C promised `uxItemSize` readable bytes.
-    let value = unsafe { read_item(pvItemToQueue, size.load(Ordering::SeqCst)) };
+    let value = unsafe { read_item(pvItemToQueue, size.load(Ordering::Relaxed)) };
     // As the task-side form: every position decoded, none inferred.
     let position = match CopyPosition::decode(xCopyPosition) {
         Some(CopyPosition::Overwrite) => {
@@ -1568,9 +1656,8 @@ pub unsafe extern "C" fn xQueueReceiveFromISR(
     };
     match with_kernel(|k| k.queue_receive_from_isr(q)) {
         Some(Ok((value, woken))) => {
-            let value = item_for_c(q, value);
             // SAFETY: the C promised `uxItemSize` writable bytes.
-            unsafe { write_item(pvBuffer, value, size.load(Ordering::SeqCst)) };
+            unsafe { write_item(pvBuffer, value, size.load(Ordering::Relaxed)) };
             // SAFETY: the caller's own flag, if it passed one.
             unsafe { set_woken(pxHigherPriorityTaskWoken, woken) };
             PD_PASS
@@ -1593,9 +1680,8 @@ pub unsafe extern "C" fn xQueuePeekFromISR(
     };
     match with_kernel(|k| k.queue_peek_from_isr(q)) {
         Some(Ok(value)) => {
-            let value = item_for_c(q, value);
             // SAFETY: the C promised `uxItemSize` writable bytes.
-            unsafe { write_item(pvBuffer, value, size.load(Ordering::SeqCst)) };
+            unsafe { write_item(pvBuffer, value, size.load(Ordering::Relaxed)) };
             PD_PASS
         }
         _ => PD_FAIL,
@@ -1695,16 +1781,12 @@ pub extern "C" fn xQueueTakeMutexRecursive(
 pub extern "C" fn xQueueCreateSet(uxEventQueueLength: UBaseType_t) -> *mut c_void {
     match with_kernel(|k| k.queue_create_set(uxEventQueueLength as usize)) {
         Some(Ok(h)) => {
-            let i = h.index() as usize;
             // A set is a queue of handles, so it has an item size like any
             // other queue -- and without one every `xQueuePeek` on it
             // copied ZERO bytes and reported `pdPASS`, leaving the caller's
             // handle at whatever it already held.
-            if let Some(size) = ITEM_SIZES.get(i) {
-                size.store(SET_ITEM_BYTES, Ordering::SeqCst);
-            }
-            if let Some(flag) = IS_SET.get(i) {
-                flag.store(true, Ordering::SeqCst);
+            if !describe_items(h, SET_ITEMS) {
+                return core::ptr::null_mut();
             }
             QUEUES_MADE.fetch_add(1, Ordering::Relaxed);
             queue_to_c(h)
@@ -1749,7 +1831,7 @@ pub extern "C" fn xQueueSelectFromSet(
     xQueueSet: *mut c_void,
     xTicksToWait: TickType_t,
 ) -> *mut c_void {
-    let Some(set) = queue_from_c(xQueueSet) else {
+    let Some(set) = queue_from_c(xQueueSet).filter(|&q| is_a_set(q)) else {
         return core::ptr::null_mut();
     };
     let ticks = u64::from(xTicksToWait);
@@ -1773,13 +1855,29 @@ pub extern "C" fn xQueueSelectFromSet(
 /// `xQueueSelectFromSetFromISR`.
 #[no_mangle]
 pub extern "C" fn xQueueSelectFromSetFromISR(xQueueSet: *mut c_void) -> *mut c_void {
-    let Some(set) = queue_from_c(xQueueSet) else {
+    // `queue.c`'s own body: a set is a queue of handles, so selecting from an
+    // interrupt is receiving from one. The TASK-side select was called here,
+    // which takes the task's critical section and its blocking path.
+    if !queue_from_c(xQueueSet).is_some_and(is_a_set) {
         return core::ptr::null_mut();
-    };
-    match with_kernel(|k| k.queue_select_from_set(set, 0)) {
-        Some(Ok(Wait::Ready(Some(q)))) => queue_to_c(q),
-        _ => core::ptr::null_mut(),
     }
+    // As wide as the widest item, not as one handle: the receive writes what
+    // the QUEUE says its items are. The test above has already refused every
+    // other queue; this is what makes the write in bounds without it.
+    let mut member = 0u64;
+    const _: () = assert!(MAX_ITEM_BYTES as usize <= size_of::<u64>());
+    const _: () = assert!(SET_ITEM_BYTES as usize <= size_of::<u64>());
+    // SAFETY: a receive writes at most the wider of `MAX_ITEM_BYTES` and
+    // `SET_ITEM_BYTES`, and `member` holds either.
+    let _ = unsafe {
+        xQueueReceiveFromISR(
+            xQueueSet,
+            core::ptr::from_mut(&mut member).cast::<c_void>(),
+            core::ptr::null_mut(),
+        )
+    };
+    // The item was written little-endian; an empty set wrote nothing.
+    u64::from_le(member) as usize as *mut c_void
 }
 
 // ===================================================== the event groups ==
@@ -2020,6 +2118,11 @@ pub unsafe extern "C" fn xStreamBufferSend(
     let Some(b) = stream_from_c(xStreamBuffer) else {
         return 0;
     };
+    // `stream_buffer.c` asserts on a NULL. A slice of one is not a thing Rust
+    // has, whatever its length, so it is turned away here.
+    if pvTxData.is_null() {
+        return 0;
+    }
     // SAFETY: the C promised `xDataLengthBytes` readable bytes.
     let data = unsafe { core::slice::from_raw_parts(pvTxData.cast::<u8>(), xDataLengthBytes) };
     let ticks = u64::from(xTicksToWait);
@@ -2028,11 +2131,10 @@ pub unsafe extern "C" fn xStreamBufferSend(
         match with_kernel(|k| k.stream_buffer_send(b, data, ticks)) {
             Some(Ok(Wait::Ready(n))) => return n,
             Some(Ok(Wait::Blocked)) => {
-                spin_guard(&mut spins, "xStreamBufferSend");
                 if ticks == 0 {
                     return 0;
                 }
-                crate::yield_now();
+                spins = wait_again(spins, "xStreamBufferSend");
             }
             _ => return 0,
         }
@@ -2050,6 +2152,9 @@ pub unsafe extern "C" fn xStreamBufferReceive(
     let Some(b) = stream_from_c(xStreamBuffer) else {
         return 0;
     };
+    if pvRxData.is_null() {
+        return 0;
+    }
     // SAFETY: the C promised `xBufferLengthBytes` writable bytes.
     let out = unsafe { core::slice::from_raw_parts_mut(pvRxData.cast::<u8>(), xBufferLengthBytes) };
     let ticks = u64::from(xTicksToWait);
@@ -2068,15 +2173,15 @@ pub unsafe extern "C" fn xStreamBufferReceive(
     // "two of ~290 on the M3, zero on the host" is exactly that shape. An
     // instrument that reproduces the asymmetry it is measuring has to be
     // ruled out before the asymmetry is believed.
-    let mut entered_at: Option<u64> = None;
+    let mut entered_at = 0u64;
     loop {
         let Some((now, outcome)) =
             with_kernel(|k| (k.tick_count(), k.stream_buffer_receive(b, out, ticks)))
         else {
             return 0;
         };
-        if entered_at.is_none() {
-            entered_at = Some(now);
+        if spins == 0 {
+            entered_at = now;
         }
         match outcome {
             Ok(Wait::Ready(n)) => {
@@ -2084,36 +2189,45 @@ pub unsafe extern "C" fn xStreamBufferReceive(
                     if let Some(c) = SB_RECV_BYTES.get(n.min(9)) {
                         c.fetch_add(1, Ordering::Relaxed);
                     }
-                    let trigger = IS_TRIGGER_BUFFER
+                    // `Relaxed`: set when the buffer was created, before the
+                    // C had a handle to receive with.
+                    if IS_TRIGGER_BUFFER
                         .get(b.index() as usize)
-                        .is_some_and(|f| f.load(Ordering::SeqCst));
-                    if trigger {
-                        if let Some(c) = SB_TRIGGER_BYTES.get(n.min(9)) {
-                            c.fetch_add(1, Ordering::Relaxed);
-                        }
-                        let blocked = now.saturating_sub(entered_at.unwrap_or(now));
-                        if let Some(c) = SB_TRIGGER_TICKS.get((blocked as usize).min(9)) {
-                            c.fetch_add(1, Ordering::Relaxed);
-                        }
-                        // A receive that blocked longer than it asked.
-                        if blocked > ticks {
-                            let which = SB_OVERBLOCKS.fetch_add(1, Ordering::Relaxed) as usize;
-                            if let Some(slot) = SB_OVERBLOCK_AT.get(which) {
-                                slot.store(entered_at.unwrap_or(0) as u32, Ordering::Relaxed);
-                            }
-                        }
+                        .is_some_and(|f| f.load(Ordering::Relaxed))
+                    {
+                        note_trigger_receive(n, ticks, entered_at, now);
                     }
                 }
                 return n;
             }
             Ok(Wait::Blocked) => {
-                spin_guard(&mut spins, "xStreamBufferReceive");
                 if ticks == 0 {
                     return 0;
                 }
-                crate::yield_now();
+                spins = wait_again(spins, "xStreamBufferReceive");
             }
             Err(_) => return 0,
+        }
+    }
+}
+
+/// The trigger-level test's receive, by bytes and by ticks blocked. Out of
+/// line: one nine-byte buffer in the demo set is what it is for.
+#[cold]
+#[inline(never)]
+fn note_trigger_receive(n: usize, ticks: u64, entered_at: u64, now: u64) {
+    if let Some(c) = SB_TRIGGER_BYTES.get(n.min(9)) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+    let blocked = now.saturating_sub(entered_at);
+    if let Some(c) = SB_TRIGGER_TICKS.get((blocked as usize).min(9)) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+    // A receive that blocked longer than it asked.
+    if blocked > ticks {
+        let which = SB_OVERBLOCKS.fetch_add(1, Ordering::Relaxed) as usize;
+        if let Some(slot) = SB_OVERBLOCK_AT.get(which) {
+            slot.store(entered_at as u32, Ordering::Relaxed);
         }
     }
 }
@@ -2126,6 +2240,9 @@ pub unsafe extern "C" fn xStreamBufferSendFromISR(
     xDataLengthBytes: usize,
     pxHigherPriorityTaskWoken: *mut BaseType_t,
 ) -> usize {
+    if pvTxData.is_null() {
+        return 0;
+    }
     let Some(b) = stream_from_c(xStreamBuffer) else {
         return 0;
     };
@@ -2150,6 +2267,9 @@ pub unsafe extern "C" fn xStreamBufferReceiveFromISR(
     xBufferLengthBytes: usize,
     pxHigherPriorityTaskWoken: *mut BaseType_t,
 ) -> usize {
+    if pvRxData.is_null() {
+        return 0;
+    }
     let Some(b) = stream_from_c(xStreamBuffer) else {
         return 0;
     };
@@ -2299,8 +2419,8 @@ const NAME_BYTES: usize =
 /// pcTimerGetName( ... ), "FR Timer" ) == 0 )`. Returning `""` passed
 /// every other demo in the corpus and failed on the first line of the one
 /// that looks.
-const NO_NAME: [AtomicU8; NAME_BYTES] = [const { AtomicU8::new(0) }; NAME_BYTES];
-static TIMER_NAMES: [[AtomicU8; NAME_BYTES]; crate::TIMERS] = [NO_NAME; crate::TIMERS];
+static TIMER_NAMES: [[AtomicU8; NAME_BYTES]; crate::TIMERS] =
+    [const { [const { AtomicU8::new(0) }; NAME_BYTES] }; crate::TIMERS];
 
 /// Record a timer's name at creation, truncating as the C's fixed-width
 /// array does.
@@ -2331,6 +2451,9 @@ type TimerCallbackFunction_t = unsafe extern "C" fn(*mut c_void);
 /// A ring rather than a flag per timer, because two expiries of the same
 /// auto-reload timer are two callbacks and collapsing them would be a
 /// quiet fidelity loss.
+///
+/// `Relaxed` throughout: the daemon task writes the ring and the daemon task
+/// drains it, so there is no second party to order the slots against.
 const EXPIRY_RING: usize = 64;
 #[allow(clippy::declare_interior_mutable_const)]
 const NO_EXPIRY: AtomicU32 = AtomicU32::new(0);
@@ -2357,7 +2480,7 @@ pub fn note_timer_expiry(timer: rusty_rtos_core::handle::TimerHandle) {
     }
     let slot = (head as usize) % EXPIRY_RING;
     if let Some(cell) = EXPIRED.get(slot) {
-        cell.store(timer.to_raw(), Ordering::SeqCst);
+        cell.store(timer.to_raw(), Ordering::Relaxed);
         EXPIRY_HEAD.store(head.wrapping_add(1), Ordering::Relaxed);
     }
 }
@@ -2376,14 +2499,16 @@ pub fn drain_timer_expiries() {
         let Some(cell) = EXPIRED.get(slot) else {
             return;
         };
-        let raw = cell.load(Ordering::SeqCst);
+        let raw = cell.load(Ordering::Relaxed);
         EXPIRY_TAIL.store(tail.wrapping_add(1), Ordering::Relaxed);
 
         let timer = rusty_rtos_core::handle::TimerHandle::from_raw(raw);
         let Some(entry) = TIMER_CALLBACKS.get(timer.index() as usize) else {
             continue;
         };
-        let f = entry.load(Ordering::SeqCst);
+        // Written once, before `xTimerCreate` gives anybody the handle to
+        // start the timer with.
+        let f = entry.load(Ordering::Relaxed);
         if f == 0 {
             continue;
         }
@@ -2420,6 +2545,10 @@ pub unsafe extern "C" fn xTimerCreate(
         Some(Ok(h)) => {
             TIMERS_MADE.fetch_add(1, Ordering::Relaxed);
             if let Some(slot) = TIMER_CALLBACKS.get(h.index() as usize) {
+                // `SeqCst`, though the daemon's load is not: the fence after
+                // it puts the callback before whatever the C stores the handle
+                // in, for another hart that starts the timer from there.
+                // Without it that hart's daemon can read zero and skip.
                 slot.store(pxCallbackFunction as usize, Ordering::SeqCst);
             }
             remember_timer_name(h.index() as usize, name);
@@ -2489,13 +2618,16 @@ pub unsafe extern "C" fn xTimerGenericCommandFromISR(
         return PD_FAIL;
     };
     let value = u64::from(xOptionalValue);
-    let done = match xCommandID {
-        6 => with_kernel(|k| k.timer_start_from_isr(t)),
-        7 => with_kernel(|k| k.timer_reset_from_isr(t)),
-        8 => with_kernel(|k| k.timer_stop_from_isr(t)),
-        9 => with_kernel(|k| k.timer_change_period_from_isr(t, value)),
-        _ => return PD_FAIL,
-    };
+    if !(6..=9).contains(&xCommandID) {
+        return PD_FAIL;
+    }
+    let done = with_kernel(|k| match xCommandID {
+        6 => k.timer_start_from_isr(t),
+        7 => k.timer_reset_from_isr(t),
+        8 => k.timer_stop_from_isr(t),
+        // 9: everything else was turned away above.
+        _ => k.timer_change_period_from_isr(t, value),
+    });
     match done {
         Some(Ok((true, woken))) => {
             // SAFETY: the caller's own flag, if it passed one.
@@ -2703,6 +2835,9 @@ pub unsafe extern "C" fn sprintf(
     if out.is_null() || format.is_null() {
         return -1;
     }
+    // Both only index a string in memory, and no object is longer than half
+    // the address space, so neither count can wrap and neither needs a
+    // saturating step.
     let mut written: usize = 0;
     let mut read: usize = 0;
     // SAFETY: both pointers are non-null and the C owns NUL-terminated
@@ -2713,19 +2848,19 @@ pub unsafe extern "C" fn sprintf(
             if ch == 0 {
                 break;
             }
-            read = read.saturating_add(1);
+            read = read.wrapping_add(1);
             if ch != b'%' as core::ffi::c_char {
                 *out.add(written) = ch;
-                written = written.saturating_add(1);
+                written = written.wrapping_add(1);
                 continue;
             }
             // A conversion. Skip a single `l` length modifier, which is the
             // only one `%lu` needs.
             let mut spec = *format.add(read);
-            read = read.saturating_add(1);
+            read = read.wrapping_add(1);
             if spec == b'l' as core::ffi::c_char {
                 spec = *format.add(read);
-                read = read.saturating_add(1);
+                read = read.wrapping_add(1);
             }
             let signed = match spec {
                 c if c == b'd' as core::ffi::c_char || c == b'i' as core::ffi::c_char => true,
@@ -2747,8 +2882,8 @@ pub unsafe extern "C" fn sprintf(
 #[cfg(target_os = "none")]
 fn write_u32(out: *mut core::ffi::c_char, at: usize, value: u32, signed: bool) -> usize {
     // Ten digits holds `u32::MAX`; the sign is written separately.
-    let mut digits = [0u8; 10];
-    let mut count = 0usize;
+    let mut digits = [b'0'; 10];
+    let mut leading = digits.len();
     let negative = signed && (value as i32) < 0;
     // `unsigned_abs` rather than a negation, so `i32::MIN` is not a special
     // case that panics in debug and wraps in release.
@@ -2757,12 +2892,11 @@ fn write_u32(out: *mut core::ffi::c_char, at: usize, value: u32, signed: bool) -
     } else {
         value
     };
-    loop {
-        let digit = (rest % 10) as u8;
-        if let Some(slot) = digits.get_mut(count) {
-            *slot = b'0'.saturating_add(digit);
-        }
-        count = count.saturating_add(1);
+    // Least significant first, from the end of the array, so what is left is
+    // the number in reading order behind `leading` unused places.
+    for slot in digits.iter_mut().rev() {
+        *slot = b'0' | (rest % 10) as u8;
+        leading = leading.wrapping_sub(1);
         rest /= 10;
         if rest == 0 {
             break;
@@ -2774,13 +2908,11 @@ fn write_u32(out: *mut core::ffi::c_char, at: usize, value: u32, signed: bool) -
     unsafe {
         if negative {
             *out.add(written) = b'-' as core::ffi::c_char;
-            written = written.saturating_add(1);
+            written = written.wrapping_add(1);
         }
-        // Most significant first: the loop above produced them backwards.
-        for index in (0..count).rev() {
-            let digit = digits.get(index).copied().unwrap_or(b'0');
+        for &digit in digits.iter().skip(leading) {
             *out.add(written) = digit as core::ffi::c_char;
-            written = written.saturating_add(1);
+            written = written.wrapping_add(1);
         }
     }
     written
@@ -2799,7 +2931,9 @@ pub unsafe extern "C" fn strlen(s: *const core::ffi::c_char) -> usize {
     let mut len = 0usize;
     // SAFETY: non-null and NUL-terminated, by the contract above.
     while unsafe { *s.add(len) } != 0 {
-        len = len.saturating_add(1);
+        // Cannot wrap: `len` indexes one object, and no object is longer
+        // than half the address space.
+        len = len.wrapping_add(1);
     }
     len
 }

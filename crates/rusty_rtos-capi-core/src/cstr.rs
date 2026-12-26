@@ -34,16 +34,22 @@ pub fn strnlen(haystack: &[u8], limit: usize) -> usize {
 
 /// The name a C string denotes, truncated at `limit` and at its NUL.
 ///
+/// Bytes that are not UTF-8 give `""`, as [`text_from`].
+#[must_use]
+pub fn name_from(haystack: &[u8], limit: usize) -> &str {
+    let n = strnlen(haystack, limit);
+    haystack.get(..n).map_or("", text_from)
+}
+
+/// The text of a C string whose length is already known.
+///
 /// Bytes that are not UTF-8 give `""` rather than an error: a task name is
 /// a diagnostic, and refusing to create a task because its name was
 /// Latin-1 would be a worse answer than an unnamed task.
 #[must_use]
-pub fn name_from(haystack: &[u8], limit: usize) -> &str {
-    let n = strnlen(haystack, limit);
-    haystack
-        .get(..n)
-        .and_then(|b| core::str::from_utf8(b).ok())
-        .unwrap_or("")
+#[inline]
+pub fn text_from(bytes: &[u8]) -> &str {
+    core::str::from_utf8(bytes).unwrap_or("")
 }
 
 #[cfg(test)]

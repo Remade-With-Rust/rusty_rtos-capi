@@ -1,0 +1,26 @@
+# Unit tests for `seam/abi.rs`, which no workspace member compiles.
+#
+#   cargo test --manifest-path hosted/seam-gate/Cargo.toml
+#
+# No C toolchain and no oracle checkout: the tests call the seam the way C
+# does, on the real kernel, over a port that only counts. `capi-host` is the
+# cell that runs the unmodified C.
+[package]
+name = "seam-gate"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rusty_rtos-capi-core = { path = "../../crates/rusty_rtos-capi-core", default-features = false }
+rusty_rtos_kernel-core = { path = "../../../rusty_rtos_kernel/crates/rusty_rtos_kernel-core", default-features = false }
+rusty_rtos_core = { path = "../../../rusty_rtos_core/crates/rusty_rtos_core", default-features = false }
+rusty_rtos_heap-core = { path = "../../../rusty_rtos_heap/crates/rusty_rtos_heap-core", default-features = false }
+
+[workspace]
+
+# The kernel and the heap ask crates.io for the core crate and the seam takes it
+# by path: two copies are two sets of handle types. One copy, the one beside us.
+[patch.crates-io]
+rusty_rtos_core = { path = "../../../rusty_rtos_core/crates/rusty_rtos_core" }
