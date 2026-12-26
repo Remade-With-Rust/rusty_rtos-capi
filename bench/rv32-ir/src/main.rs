@@ -426,6 +426,32 @@ fn queue_rows() {
         }
         fold(h, c!(xQueueGenericCreate(4, 9, 0)) as u64) // refused
     });
+
+    // Handles that are not a set's, last because it makes one more. It is
+    // also the 32-bit test that a wrong handle writes over nothing.
+    let not_sets: [*mut c_void; 6] = [
+        sized[5],
+        q4,
+        sized[2],
+        sized[0],
+        c!(xQueueCreateCountingSemaphore(2, 1)),
+        null_mut(),
+    ];
+    row("set_wrong_kind", || {
+        let mut h = SEED;
+        for &q in black_box(&not_sets) {
+            let (v, mut o) = (black_box(0x4141_4141_0001_0007u64), 0u64);
+            h = fold(h, c!(xQueueGenericSend(q, cp(&v), 0, BACK)) as u64);
+            for _ in 0..2 {
+                let member = c!(xQueueSelectFromSetFromISR(q));
+                assert!(member.is_null());
+                h = fold(h, member as u64);
+            }
+            h = fold(h, c!(xQueueReceive(q, mp(&mut o), 0)) as u64);
+            h = fold(h, black_box(o));
+        }
+        h
+    });
 }
 
 fn task_rows() {

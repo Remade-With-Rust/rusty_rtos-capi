@@ -301,6 +301,20 @@ fn describe_items(queue: QueueHandle, items: u32) -> bool {
     true
 }
 
+/// Does this C handle name a queue SET?
+///
+/// Selecting from anything else answers NULL and takes nothing. An ordinary
+/// queue's item is the program's data, and returned as a member it is a
+/// pointer the C will use: `queue.c` returns it, having no way to tell.
+///
+/// The generation is not looked at here. A stale handle is refused by the
+/// kernel call that follows.
+fn is_a_set(handle: *mut c_void) -> bool {
+    queue_from_c(handle)
+        .and_then(|q| ITEM_SIZES.get(q.index() as usize))
+        .is_some_and(|size| size.load(Ordering::Relaxed) == SET_ITEMS)
+}
+
 /// The widest item this seam can carry, and why.
 ///
 /// A Kairos queue holds a `u64` per slot; a FreeRTOS queue copies an
@@ -1841,8 +1855,17 @@ pub extern "C" fn xQueueSelectFromSetFromISR(xQueueSet: *mut c_void) -> *mut c_v
     // `queue.c`'s own body: a set is a queue of handles, so selecting from an
     // interrupt is receiving from one. The TASK-side select was called here,
     // which takes the task's critical section and its blocking path.
-    let mut member: *mut c_void = core::ptr::null_mut();
-    // SAFETY: a set's item is one handle, and `member` is one handle wide.
+    if !is_a_set(xQueueSet) {
+        return core::ptr::null_mut();
+    }
+    // As wide as the widest item, not as one handle: the receive writes what
+    // the QUEUE says its items are. The test above has already refused every
+    // other queue; this is what makes the write in bounds without it.
+    let mut member = 0u64;
+    const _: () = assert!(MAX_ITEM_BYTES as usize <= size_of::<u64>());
+    const _: () = assert!(SET_ITEM_BYTES as usize <= size_of::<u64>());
+    // SAFETY: a receive writes at most the wider of `MAX_ITEM_BYTES` and
+    // `SET_ITEM_BYTES`, and `member` holds either.
     let _ = unsafe {
         xQueueReceiveFromISR(
             xQueueSet,
@@ -1850,7 +1873,8 @@ pub extern "C" fn xQueueSelectFromSetFromISR(xQueueSet: *mut c_void) -> *mut c_v
             core::ptr::null_mut(),
         )
     };
-    member
+    // The item was written little-endian; an empty set wrote nothing.
+    u64::from_le(member) as usize as *mut c_void
 }
 
 // ===================================================== the event groups ==
