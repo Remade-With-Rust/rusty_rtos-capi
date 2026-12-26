@@ -105,11 +105,12 @@ struct CEntry {
     param: AtomicUsize,
 }
 
-const NO_ENTRY: CEntry = CEntry {
-    func: AtomicUsize::new(0),
-    param: AtomicUsize::new(0),
-};
-static C_ENTRIES: [CEntry; TASKS] = [NO_ENTRY; TASKS];
+static C_ENTRIES: [CEntry; TASKS] = [const {
+    CEntry {
+        func: AtomicUsize::new(0),
+        param: AtomicUsize::new(0),
+    }
+}; TASKS];
 
 /// What each armed task slot holds, for the fault handler: a task that
 /// faulted before its entry point was recorded, or one whose saved stack
@@ -121,14 +122,14 @@ pub(crate) fn report_slots() {
         TASKS_MADE.load(Ordering::Relaxed),
         TASKS_ENTERED.load(Ordering::Relaxed)
     );
-    for i in 0..TASKS {
+    for (i, entry) in C_ENTRIES.iter().enumerate() {
         // `where_it_runs` is the cell's: a saved stack pointer on the
         // chip, a thread handle on a host. Zero means "armed with
         // nowhere to run", which is the state that caused a fault to
         // `pc = 0` a long way from the call that made it.
         let sp = crate::where_it_runs(i);
-        let func = C_ENTRIES[i].func.load(Ordering::Relaxed);
-        let param = C_ENTRIES[i].param.load(Ordering::Relaxed);
+        let func = entry.func.load(Ordering::Relaxed);
+        let param = entry.param.load(Ordering::Relaxed);
         if sp == 0 && func == 0 {
             continue;
         }
@@ -194,8 +195,8 @@ pub fn state_line(n: u32) {
 pub(crate) fn report_tasks() {
     use rusty_rtos_kernel_core::kernel::TaskState;
     crate::note!("CAPI task states at the failure:");
-    for i in 0..TASKS {
-        let func = C_ENTRIES[i].func.load(Ordering::Relaxed);
+    for (i, entry) in C_ENTRIES.iter().enumerate() {
+        let func = entry.func.load(Ordering::Relaxed);
         if func == 0 && crate::where_it_runs(i) == 0 {
             continue;
         }
@@ -470,7 +471,7 @@ pub unsafe extern "C" fn xTaskCreate(
     // A stack this cell cannot give is a refusal, not a smaller stack. The
     // C asked for a depth; silently supplying less is how a task overflows
     // into its neighbour three hours later.
-    if uxStackDepth as usize > STACK_WORDS {
+    if uxStackDepth > STACK_WORDS {
         return PD_FAIL;
     }
 
@@ -498,9 +499,7 @@ pub unsafe extern "C" fn xTaskCreate(
         };
         let index = handle.index() as usize;
 
-        let Some(entry) = C_ENTRIES.get(index) else {
-            return None;
-        };
+        let entry = C_ENTRIES.get(index)?;
         entry.func.store(pxTaskCode as usize, Ordering::Relaxed);
         entry.param.store(pvParameters as usize, Ordering::Relaxed);
 
@@ -2416,8 +2415,8 @@ const NAME_BYTES: usize =
 /// pcTimerGetName( ... ), "FR Timer" ) == 0 )`. Returning `""` passed
 /// every other demo in the corpus and failed on the first line of the one
 /// that looks.
-const NO_NAME: [AtomicU8; NAME_BYTES] = [const { AtomicU8::new(0) }; NAME_BYTES];
-static TIMER_NAMES: [[AtomicU8; NAME_BYTES]; crate::TIMERS] = [NO_NAME; crate::TIMERS];
+static TIMER_NAMES: [[AtomicU8; NAME_BYTES]; crate::TIMERS] =
+    [const { [const { AtomicU8::new(0) }; NAME_BYTES] }; crate::TIMERS];
 
 /// Record a timer's name at creation, truncating as the C's fixed-width
 /// array does.
