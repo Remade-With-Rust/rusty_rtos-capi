@@ -56,11 +56,11 @@ fn an_item_and_a_set_member_come_back_as_they_went_in() {
     assert_eq!(xQueueSelectFromSetFromISR(null_mut()), null_mut());
 }
 
-/// A handle to a queue that is not a set, at every item size there is. Eight
-/// bytes used to go into a local one pointer wide, over the caller's saved
+/// A handle to a queue that is not a set, at every item size there is. In an
+/// ISR, eight bytes used to go into a local one pointer wide, over the caller's saved
 /// registers on a 32-bit target: run this for one (`--target i686-...`) too.
 #[test]
-fn selecting_in_an_isr_from_what_is_not_a_set_answers_null() {
+fn selecting_from_what_is_not_a_set_answers_null() {
     let _kernel = boot();
     let item = 0x4141_4141_0001_0007u64;
     for size in 0..=8 {
@@ -69,12 +69,14 @@ fn selecting_in_an_isr_from_what_is_not_a_set_answers_null() {
         let sent = unsafe { xQueueGenericSend(q, (&raw const item).cast(), 0, 0) };
         assert_eq!(sent, PD_PASS);
         assert_eq!(xQueueSelectFromSetFromISR(q), null_mut(), "{size} bytes");
+        assert_eq!(xQueueSelectFromSet(q, 0), null_mut(), "{size} bytes");
         let mask = u64::MAX.checked_shr(64 - 8 * size as u32).unwrap_or(0);
         assert_eq!(take(q), (PD_PASS, item & mask), "{size} bytes, still there");
         vQueueDelete(q);
     }
     let sem = xQueueCreateCountingSemaphore(1, 1);
     assert_eq!(xQueueSelectFromSetFromISR(sem), null_mut());
+    assert_eq!(xQueueSelectFromSet(sem, 0), null_mut());
     assert_eq!(uxQueueMessagesWaiting(sem), 1);
 }
 

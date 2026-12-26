@@ -301,7 +301,7 @@ fn describe_items(queue: QueueHandle, items: u32) -> bool {
     true
 }
 
-/// Does this C handle name a queue SET?
+/// Is this queue a SET?
 ///
 /// Selecting from anything else answers NULL and takes nothing. An ordinary
 /// queue's item is the program's data, and returned as a member it is a
@@ -309,9 +309,9 @@ fn describe_items(queue: QueueHandle, items: u32) -> bool {
 ///
 /// The generation is not looked at here. A stale handle is refused by the
 /// kernel call that follows.
-fn is_a_set(handle: *mut c_void) -> bool {
-    queue_from_c(handle)
-        .and_then(|q| ITEM_SIZES.get(q.index() as usize))
+fn is_a_set(queue: QueueHandle) -> bool {
+    ITEM_SIZES
+        .get(queue.index() as usize)
         .is_some_and(|size| size.load(Ordering::Relaxed) == SET_ITEMS)
 }
 
@@ -1828,7 +1828,7 @@ pub extern "C" fn xQueueSelectFromSet(
     xQueueSet: *mut c_void,
     xTicksToWait: TickType_t,
 ) -> *mut c_void {
-    let Some(set) = queue_from_c(xQueueSet) else {
+    let Some(set) = queue_from_c(xQueueSet).filter(|&q| is_a_set(q)) else {
         return core::ptr::null_mut();
     };
     let ticks = u64::from(xTicksToWait);
@@ -1855,7 +1855,7 @@ pub extern "C" fn xQueueSelectFromSetFromISR(xQueueSet: *mut c_void) -> *mut c_v
     // `queue.c`'s own body: a set is a queue of handles, so selecting from an
     // interrupt is receiving from one. The TASK-side select was called here,
     // which takes the task's critical section and its blocking path.
-    if !is_a_set(xQueueSet) {
+    if !queue_from_c(xQueueSet).is_some_and(is_a_set) {
         return core::ptr::null_mut();
     }
     // As wide as the widest item, not as one handle: the receive writes what

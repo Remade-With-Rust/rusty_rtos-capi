@@ -442,8 +442,12 @@ fn queue_rows() {
         for &q in black_box(&not_sets) {
             let (v, mut o) = (black_box(0x4141_4141_0001_0007u64), 0u64);
             h = fold(h, c!(xQueueGenericSend(q, cp(&v), 0, BACK)) as u64);
-            for _ in 0..2 {
-                let member = c!(xQueueSelectFromSetFromISR(q));
+            for from_isr in [true, false] {
+                let member = if from_isr {
+                    c!(xQueueSelectFromSetFromISR(q))
+                } else {
+                    c!(xQueueSelectFromSet(q, 0))
+                };
                 assert!(member.is_null());
                 h = fold(h, member as u64);
             }
