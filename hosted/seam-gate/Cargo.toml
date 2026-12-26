@@ -19,3 +19,8 @@ rusty_rtos_core = { path = "../../../rusty_rtos_core/crates/rusty_rtos_core", de
 rusty_rtos_heap-core = { path = "../../../rusty_rtos_heap/crates/rusty_rtos_heap-core", default-features = false }
 
 [workspace]
+
+# The kernel and the heap ask crates.io for the core crate and the seam takes it
+# by path: two copies are two sets of handle types. One copy, the one beside us.
+[patch.crates-io]
+rusty_rtos_core = { path = "../../../rusty_rtos_core/crates/rusty_rtos_core" }

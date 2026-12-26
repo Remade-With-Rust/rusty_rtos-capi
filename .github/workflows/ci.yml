@@ -32,6 +32,51 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  seam:
+    # `seam/abi.rs`, the C boundary, which no workspace member compiles. Its
+    # tests take the siblings by path, so they are checked out beside this
+    # repo, at their `main`: the seam has to build against today's kernel.
+    name: seam (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - i686-unknown-linux-gnu          # pointers and UBaseType_t of 32 bits
+    defaults:
+      run:
+        working-directory: rusty_rtos-capi
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rusty_rtos-capi
+      - uses: actions/checkout@v4
+        with:
+          repository: Remade-With-Rust/rusty_rtos_core
+          path: rusty_rtos_core
+      - uses: actions/checkout@v4
+        with:
+          repository: Remade-With-Rust/rusty_rtos_kernel
+          path: rusty_rtos_kernel
+      - uses: actions/checkout@v4
+        with:
+          repository: Remade-With-Rust/rusty_rtos_heap
+          path: rusty_rtos_heap
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      # Here, not in the step above: rust-toolchain.toml picks the toolchain.
+      - run: rustup target add ${{ matrix.target }}
+      - if: matrix.target == 'i686-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+      - run: cargo test --manifest-path hosted/seam-gate/Cargo.toml --target ${{ matrix.target }}
+      # Once, on 64 bits: where UBaseType_t is a u32, its casts look needless.
+      - if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          cargo fmt --manifest-path hosted/seam-gate/Cargo.toml --check
+          cargo clippy --manifest-path hosted/seam-gate/Cargo.toml --all-targets -- -D warnings
+
   deny:
     name: cargo deny
     runs-on: ubuntu-latest
